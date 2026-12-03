@@ -3,7 +3,7 @@
  * Plugin Name: InstaMigrate
  * Plugin URI: https://wordpress.org/plugins/instamigrate/
  * Description: Migration helper for WordPress site transfers. Provides secure REST API endpoints for database import, file transfer, and search-replace. REMOVE THIS PLUGIN AFTER MIGRATION.
- * Version: 1.9.3
+ * Version: 1.9.4
  * Author: InstaWP
  * Author URI: https://instawp.com/
  * License: MIT
@@ -17,9 +17,17 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('INSTA_MIGRATE_VERSION', '1.9.3');
+define('INSTA_MIGRATE_VERSION', '1.9.4');
 define('INSTA_MIGRATE_OPTION_KEY', 'insta_migrate_api_key');
+// The temp ROOT. Since 1.9.4 nothing is written here directly: every temp file lives in a
+// per-site random folder below it, instamigrate-tmp-<token>/ (see tmp_dir()). This constant names
+// the parent, which holds only that folder and the two guard files.
 define('INSTA_MIGRATE_TEMP_DIR', wp_upload_dir()['basedir'] . '/instamigrate');
+define('INSTA_MIGRATE_TMP_TOKEN_OPTION', 'insta_migrate_tmp_token');
+define('INSTA_MIGRATE_VERSION_OPTION', 'insta_migrate_version');
+define('INSTA_MIGRATE_SWEEP_OPTION', 'insta_migrate_last_tmp_sweep');
+define('INSTA_MIGRATE_SWEEP_CRON_HOOK', 'insta_migrate_tmp_sweep');
+define('INSTA_MIGRATE_TMP_TTL', 86400); // temp files older than this are swept (24 h)
 
 // Bridge mode: file-based config so it survives DB replacement during migration.
 // Path is under WP_CONTENT_DIR because uploads/ may be archived and restored.
@@ -179,6 +187,12 @@ class InstaMigrate {
         register_deactivation_hook(__FILE__, [$this, 'deactivate']);
         // Auto-create API key if missing (needed for mu-plugins which skip activation hook)
         add_action('init', [$this, 'ensure_api_key']);
+        // 1.9.4: wp.org updates never run activate(), so the temp-folder migration runs from a
+        // stored-version check instead (F8), and the hourly temp sweep is kept scheduled (F5). A DB
+        // import replaces the cron option, so the schedule is re-checked on init, not only at activation.
+        add_action('plugins_loaded', [$this, 'maybe_upgrade']);
+        add_action('init', [$this, 'ensure_tmp_sweep_scheduled']);
+        add_action(INSTA_MIGRATE_SWEEP_CRON_HOOK, [$this, 'tmp_sweep_cron']);
 
         // Bridge mode: admin-post handlers + safety-net cron
         add_action('admin_post_instamigrate_bridge_start', [$this, 'bridge_handle_start']);
@@ -287,19 +301,601 @@ class InstaMigrate {
         return $wp_filesystem;
     }
 
+    // ─── Temp folder (1.9.4) ─────────────────────────────────────
+    //
+    // Why. Up to 1.9.3 every dump, archive and imported SQL file was written straight into the fixed,
+    // public uploads/instamigrate/ folder. Many servers list a folder that has no index file, and its
+    // only guard was an Apache .htaccess that /cleanup deleted, so an unauthenticated visitor could
+    // list the folder, download a database dump and read this plugin's API key out of it (Patchstack,
+    // "Sensitive Data Exposure <= 1.9.3").
+    //
+    // Now:
+    //   F1  every temp file lives in uploads/instamigrate/instamigrate-tmp-<token>/, where <token> is
+    //       32 hex characters from random_bytes(16), kept in the insta_migrate_tmp_token option.
+    //   F2  index.php + index.html are written into the root, the token folder and every folder below
+    //       it before anything is written there. If they cannot be written the route refuses.
+    //   F4  every file name the plugin chooses carries another 128 random bits.
+    //   F5  a sweep deletes anything older than 24 h; /db/import deletes what it imported.
+    //   F11 /cleanup and deactivation forget the token, so the next run uses a new folder.
+    //
+    // The root itself only ever holds the two guard files and token folders. Nothing creates the
+    // token folder except a route that is about to write into it, so after /cleanup the root lists
+    // as empty (scripts/remove-temp-dir.sh relies on that; /files/list hides the guards, F9).
+
+    /** Guard files written into every temp folder, and hidden from /files/list (F2, F9). */
+    private static function guard_files() {
+        return [
+            'index.php'  => "<?php\n// Silence is golden.\n",
+            'index.html' => "<!DOCTYPE html><html><head><title></title></head><body></body></html>\n",
+        ];
+    }
+
+    /** 32 lowercase hex characters from a CSPRNG, or false when none is available (callers fail closed). */
+    private static function random_hex32() {
+        if (function_exists('random_bytes')) {
+            try {
+                $b = random_bytes(16);
+                if (is_string($b) && strlen($b) === 16) {
+                    return bin2hex($b);
+                }
+            } catch (Exception $e) {
+                // fall through to OpenSSL
+            } catch (\Throwable $e) {
+                // fall through to OpenSSL
+            }
+        }
+        if (function_exists('openssl_random_pseudo_bytes')) {
+            $strong = false;
+            $b = openssl_random_pseudo_bytes(16, $strong);
+            if (is_string($b) && strlen($b) === 16 && $strong) {
+                return bin2hex($b);
+            }
+        }
+        return false;
+    }
+
+    // The token is stored like the API key: a network option on multisite, a non-autoloaded option
+    // otherwise.
+    private function get_tmp_token_raw() {
+        return is_multisite() ? get_site_option(INSTA_MIGRATE_TMP_TOKEN_OPTION) : get_option(INSTA_MIGRATE_TMP_TOKEN_OPTION);
+    }
+
+    private function set_tmp_token_raw($token) {
+        if (is_multisite()) {
+            return update_site_option(INSTA_MIGRATE_TMP_TOKEN_OPTION, $token);
+        }
+        return update_option(INSTA_MIGRATE_TMP_TOKEN_OPTION, $token, false);
+    }
+
+    private function delete_tmp_token() {
+        return is_multisite() ? delete_site_option(INSTA_MIGRATE_TMP_TOKEN_OPTION) : delete_option(INSTA_MIGRATE_TMP_TOKEN_OPTION);
+    }
+
+    /** The folder token, created when missing (F1). False only when no CSPRNG is available. */
+    private function tmp_token() {
+        $token = $this->get_tmp_token_raw();
+        if (is_string($token) && preg_match('/^[a-f0-9]{32}$/', $token)) {
+            return $token;
+        }
+        $token = self::random_hex32();
+        if ($token === false) {
+            return false;
+        }
+        $this->set_tmp_token_raw($token);
+        return $token;
+    }
+
+    /** Absolute path of the random temp folder (it may not exist yet), or WP_Error. Replaces INSTA_MIGRATE_TEMP_DIR as the place files go. */
+    private function tmp_dir() {
+        $token = $this->tmp_token();
+        if ($token === false) {
+            return new WP_Error('temp_dir_error', 'Cannot create a random temp folder name (no secure random source).', ['status' => 500]);
+        }
+        return INSTA_MIGRATE_TEMP_DIR . '/instamigrate-tmp-' . $token;
+    }
+
+    /**
+     * $path made absolute and free of symlinks as far as it exists: realpath() of the nearest existing
+     * ancestor plus the components below it. False when that tail contains '..' (or nothing resolves).
+     */
+    private function resolve_path($path) {
+        if (!is_string($path) || $path === '') {
+            return false;
+        }
+        $probe = $path;
+        $rest  = [];
+        $hops  = 0;
+        while (!file_exists($probe) && $hops < 64) {
+            $base = basename($probe);
+            if ($base === '..') {
+                return false;
+            }
+            if ($base !== '' && $base !== '.') {
+                array_unshift($rest, $base);
+            }
+            $parent = dirname($probe);
+            if ($parent === $probe) {
+                break;
+            }
+            $probe = $parent;
+            $hops++;
+        }
+        $real = realpath($probe);
+        if ($real === false) {
+            return false;
+        }
+        return rtrim($real, '/\\') . ($rest ? '/' . implode('/', $rest) : '');
+    }
+
+    /** Path of $path below the temp root ('' for the root itself), or false when it is not inside it. */
+    private function tmp_relative($path) {
+        $root = $this->resolve_path(INSTA_MIGRATE_TEMP_DIR);
+        $p    = $this->resolve_path($path);
+        if ($root === false || $p === false) {
+            return false;
+        }
+        if ($p === $root) {
+            return '';
+        }
+        if (strpos($p, $root . '/') === 0) {
+            return substr($p, strlen($root) + 1);
+        }
+        return false;
+    }
+
+    /** Write any missing guard file into $dir. Never overwrites a file that is already there. */
+    private function write_guards($dir) {
+        foreach (self::guard_files() as $name => $content) {
+            $f = $dir . '/' . $name;
+            if (file_exists($f)) {
+                continue;
+            }
+            // Plain file_put_contents, not WP_Filesystem: on a host where WP_Filesystem is FTP-backed
+            // or unavailable the guard must still land, and every other temp write here is direct I/O.
+            if (@file_put_contents($f, $content) === false || !file_exists($f)) {
+                return new WP_Error(
+                    'temp_guard_failed',
+                    'Cannot write the protective index files in the plugin temp folder, so nothing was written.',
+                    ['status' => 500]
+                );
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Make sure $dir exists (when $create) and that the temp root and every folder from the root down
+     * to $dir carry the guard files (F2). A path outside the temp root is left alone and returns true:
+     * routes that accept a caller path elsewhere in uploads/ or wp-content/ behave as before.
+     * Returns true or WP_Error; callers must not write when it is an error (fail closed).
+     */
+    private function guard_dir($dir, $create = true) {
+        $rel = $this->tmp_relative($dir);
+        if ($rel === false) {
+            return true;
+        }
+        if ($create && !is_dir($dir) && !wp_mkdir_p($dir)) {
+            return new WP_Error('temp_dir_error', 'Cannot create the plugin temp folder.', ['status' => 500]);
+        }
+        $cur = INSTA_MIGRATE_TEMP_DIR;
+        if (!is_dir($cur)) {
+            return new WP_Error('temp_dir_error', 'Cannot create the plugin temp folder.', ['status' => 500]);
+        }
+        $r = $this->write_guards($cur);
+        if (is_wp_error($r)) {
+            return $r;
+        }
+        foreach (explode('/', $rel) as $part) {
+            if ($part === '') {
+                continue;
+            }
+            $cur .= '/' . $part;
+            if (!is_dir($cur)) {
+                break; // $create=false and the folder is not there yet: nothing below it to guard
+            }
+            $r = $this->write_guards($cur);
+            if (is_wp_error($r)) {
+                return $r;
+            }
+        }
+        return true;
+    }
+
+    /** Guard $dir and every folder below it (used after extracting into the temp folder). */
+    private function guard_tree($dir, $depth = 0) {
+        if ($depth > 64 || !is_dir($dir) || is_link($dir)) {
+            return true;
+        }
+        $r = $this->write_guards($dir);
+        if (is_wp_error($r)) {
+            return $r;
+        }
+        $items = @scandir($dir);
+        if ($items === false) {
+            return true;
+        }
+        foreach ($items as $item) {
+            if ($item === '.' || $item === '..') {
+                continue;
+            }
+            $full = $dir . '/' . $item;
+            if (is_dir($full) && !is_link($full)) {
+                $r = $this->guard_tree($full, $depth + 1);
+                if (is_wp_error($r)) {
+                    return $r;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Create the random temp folder with its guards and return its path (or WP_Error). Every route
+     * that writes a temp file calls this first.
+     */
+    private function prepare_tmp_dir() {
+        $dir = $this->tmp_dir();
+        if (is_wp_error($dir)) {
+            return $dir;
+        }
+        if (!is_dir(INSTA_MIGRATE_TEMP_DIR) && !wp_mkdir_p(INSTA_MIGRATE_TEMP_DIR)) {
+            return new WP_Error('temp_dir_error', 'Cannot create the plugin temp folder.', ['status' => 500]);
+        }
+        $r = $this->guard_dir($dir);
+        return is_wp_error($r) ? $r : $dir;
+    }
+
+    /**
+     * Delete everything in the temp root except the guard files — and, when $keep_token_folders, except
+     * every instamigrate-tmp-<32 hex> folder. /cleanup (F3) and the bridge cleanup action remove the
+     * token folders too, all of them, so a folder recreated under an older token (a caller holding a
+     * stale /status temp_dir) cannot outlive a cleanup. The upgrade (F8) keeps them all: it runs on
+     * plugins_loaded of ANY request, and while a /db/import is replacing the options table another
+     * request can see neither the stored version nor the token, so it cannot tell which folder is in
+     * use. 1.9.3 never made such folders; the 24 h sweep handles stale ones.
+     */
+    private function clear_tmp_root($keep_token_folders) {
+        $root = INSTA_MIGRATE_TEMP_DIR;
+        if (!is_dir($root)) {
+            return true;
+        }
+        $guards = self::guard_files();
+        $items  = @scandir($root);
+        if ($items === false) {
+            return false;
+        }
+        $ok = true;
+        foreach ($items as $item) {
+            if ($item === '.' || $item === '..' || isset($guards[$item])) {
+                continue;
+            }
+            if ($keep_token_folders && preg_match('/^instamigrate-tmp-[a-f0-9]{32}$/', $item) && is_dir($root . '/' . $item)) {
+                continue;
+            }
+            $path = $root . '/' . $item;
+            if (is_dir($path) && !is_link($path)) {
+                $this->rmdir_recursive($path);
+            } else {
+                @unlink($path);
+            }
+            if (file_exists($path) || is_link($path)) {
+                $ok = false;
+            }
+        }
+        return $ok;
+    }
+
+    /**
+     * /cleanup and the bridge cleanup action (F3, F11): delete every temp file and token folder, forget
+     * the token (the next write creates a new random folder), and rewrite the root's guard files.
+     */
+    private function cleanup_tmp() {
+        $ok = $this->clear_tmp_root(false);
+        $this->delete_tmp_token();
+        if (!is_dir(INSTA_MIGRATE_TEMP_DIR)) {
+            wp_mkdir_p(INSTA_MIGRATE_TEMP_DIR);
+        }
+        if (is_dir(INSTA_MIGRATE_TEMP_DIR)) {
+            $this->write_guards(INSTA_MIGRATE_TEMP_DIR);
+        }
+        return $ok;
+    }
+
+    /**
+     * F8: on the first request after an update to this version, delete what earlier versions left
+     * directly in the temp root (dumps, archives, import-*.sql, the old .htaccess) and set the root's
+     * guards up. Token folders are kept (see clear_tmp_root()): a DB import replaces the stored
+     * version, so this can run again in the middle of a migration. It never creates the token folder.
+     */
+    public function maybe_upgrade() {
+        if (get_option(INSTA_MIGRATE_VERSION_OPTION) === INSTA_MIGRATE_VERSION) {
+            return;
+        }
+        $this->run_upgrade();
+    }
+
+    private function run_upgrade() {
+        $cleared = $this->clear_tmp_root(true);
+        if (!is_dir(INSTA_MIGRATE_TEMP_DIR)) {
+            wp_mkdir_p(INSTA_MIGRATE_TEMP_DIR);
+        }
+        if (is_dir(INSTA_MIGRATE_TEMP_DIR)) {
+            $this->write_guards(INSTA_MIGRATE_TEMP_DIR);
+        }
+        $this->tmp_token(); // F1: the token exists from activate/upgrade on
+        // Only record the upgrade as done once the old files are really gone: an earlier version's dump
+        // that could not be deleted still holds the API key, so the next request tries again.
+        if ($cleared) {
+            update_option(INSTA_MIGRATE_VERSION_OPTION, INSTA_MIGRATE_VERSION, true);
+        }
+    }
+
+    public function ensure_tmp_sweep_scheduled() {
+        if (!wp_next_scheduled(INSTA_MIGRATE_SWEEP_CRON_HOOK)) {
+            wp_schedule_event(time() + 3600, 'hourly', INSTA_MIGRATE_SWEEP_CRON_HOOK);
+        }
+    }
+
+    public function tmp_sweep_cron() {
+        $this->sweep_tmp(true);
+    }
+
+    /** Throttled sweep run from authenticated REST calls: at most once every 10 minutes. */
+    private function maybe_sweep_tmp() {
+        $last = (int) get_option(INSTA_MIGRATE_SWEEP_OPTION);
+        if ($last > 0 && (time() - $last) < 600) {
+            return;
+        }
+        $this->sweep_tmp(true);
+    }
+
+    /**
+     * F5: delete temp files older than 24 h anywhere under the temp root (guards excluded), and folders
+     * left empty by that. Age is the later of mtime and ctime: extraction restores each file's original
+     * mtime, often years old, and must not make a just-extracted file look stale.
+     */
+    public function sweep_tmp($force = false) {
+        if (!$force) {
+            $this->maybe_sweep_tmp();
+            return;
+        }
+        update_option(INSTA_MIGRATE_SWEEP_OPTION, time(), false);
+        $root = INSTA_MIGRATE_TEMP_DIR;
+        if (!is_dir($root)) {
+            return;
+        }
+        $this->sweep_dir($root, time() - INSTA_MIGRATE_TMP_TTL, true, 0);
+    }
+
+    /** @return bool whether $dir holds nothing but guard files afterwards */
+    private function sweep_dir($dir, $cutoff, $is_root, $depth) {
+        $items = @scandir($dir);
+        if ($items === false || $depth > 64) {
+            return false;
+        }
+        $guards = self::guard_files();
+        $empty  = true;
+        foreach ($items as $item) {
+            if ($item === '.' || $item === '..') {
+                continue;
+            }
+            if (isset($guards[$item])) {
+                continue;
+            }
+            $path = $dir . '/' . $item;
+            if (is_dir($path) && !is_link($path)) {
+                if ($this->sweep_dir($path, $cutoff, false, $depth + 1) && max((int) @filemtime($path), (int) @filectime($path)) < $cutoff) {
+                    $this->rmdir_recursive($path);
+                }
+                if (file_exists($path)) {
+                    $empty = false;
+                }
+                continue;
+            }
+            $age = max((int) @filemtime($path), (int) @filectime($path));
+            if ($age > 0 && $age < $cutoff) {
+                @unlink($path);
+            }
+            if (file_exists($path) || is_link($path)) {
+                $empty = false;
+            }
+        }
+        return $empty;
+    }
+
+    /**
+     * F10: where /files/download may read from. Returns the real path when allowed; null when the path
+     * would be allowed but does not exist (404); false when it is outside the allowed places (403).
+     * Allowed: the WordPress install (ABSPATH), wp-content, the uploads folder, and wp-config.php one
+     * level above the install. A relative path is resolved against ABSPATH, which is where it resolved
+     * before (the request's working directory) and what scripts/verify-uploads.sh sends.
+     */
+    private function download_path_check($path) {
+        if (!is_string($path) || $path === '' || strpos($path, "\0") !== false) {
+            return false;
+        }
+        if (strpos($path, '/') !== 0 && !preg_match('#^[A-Za-z]:[\\\\/]#', $path)) {
+            $path = rtrim(ABSPATH, '/\\') . '/' . $path;
+        }
+        $resolved = $this->resolve_path($path);
+        if ($resolved === false) {
+            return false;
+        }
+        $uploads = wp_upload_dir();
+        $roots   = [realpath(ABSPATH), realpath($this->content_dir())];
+        if (!empty($uploads['basedir'])) {
+            $roots[] = realpath($uploads['basedir']);
+        }
+        $allowed = false;
+        foreach ($roots as $root) {
+            if ($root === false || $root === '') {
+                continue;
+            }
+            $root = rtrim($root, '/\\');
+            if ($resolved === $root || strpos($resolved, $root . '/') === 0) {
+                $allowed = true;
+                break;
+            }
+        }
+        if (!$allowed) {
+            $config = realpath(dirname(rtrim(ABSPATH, '/\\')) . '/wp-config.php');
+            $allowed = ($config !== false && $resolved === $config);
+        }
+        if (!$allowed) {
+            return false;
+        }
+        return file_exists($resolved) ? $resolved : null;
+    }
+
+    /**
+     * F7: the importing site's own API key and folder token, read before /db/import so that the import
+     * (whose dump no longer carries them, F6, or carries another site's) cannot replace them.
+     */
+    private function own_secrets_snapshot() {
+        $this->flush_own_option_caches();
+        $key   = $this->get_api_key();
+        $token = $this->get_tmp_token_raw();
+        return [
+            INSTA_MIGRATE_OPTION_KEY       => (is_string($key) && $key !== '') ? $key : null,
+            INSTA_MIGRATE_TMP_TOKEN_OPTION => (is_string($token) && $token !== '') ? $token : null,
+        ];
+    }
+
+    private function flush_own_option_caches() {
+        if (!function_exists('wp_cache_delete')) {
+            return;
+        }
+        wp_cache_delete('alloptions', 'options');
+        wp_cache_delete('notoptions', 'options');
+        wp_cache_delete(INSTA_MIGRATE_OPTION_KEY, 'options');
+        wp_cache_delete(INSTA_MIGRATE_TMP_TOKEN_OPTION, 'options');
+        if (is_multisite()) {
+            $nid = function_exists('get_current_network_id') ? get_current_network_id() : 1;
+            wp_cache_delete($nid . ':notoptions', 'site-options');
+            wp_cache_delete($nid . ':' . INSTA_MIGRATE_OPTION_KEY, 'site-options');
+            wp_cache_delete($nid . ':' . INSTA_MIGRATE_TMP_TOKEN_OPTION, 'site-options');
+        }
+    }
+
+    /**
+     * Write the snapshot back after an import, then clear the option caches (and an external object
+     * cache, which would otherwise keep serving the pre-import options). The caches are cleared BEFORE
+     * writing too: update_option() compares against the cached value and skips the write when it
+     * matches, which after an import that dropped the row would leave the site without a key. Each
+     * value is then read back from the table itself and written directly if it did not land.
+     * A key the site did not have is left as the dump set it; a token it did not have is removed.
+     */
+    private function own_secrets_restore($snapshot) {
+        global $wpdb;
+        $this->flush_own_option_caches();
+        foreach ($snapshot as $name => $value) {
+            if ($value === null) {
+                if ($name === INSTA_MIGRATE_TMP_TOKEN_OPTION) {
+                    $this->delete_tmp_token();
+                }
+                continue;
+            }
+            $autoload = ($name === INSTA_MIGRATE_OPTION_KEY);
+            if (is_multisite()) {
+                update_site_option($name, $value);
+                $table = isset($wpdb->sitemeta) ? $wpdb->sitemeta : $wpdb->base_prefix . 'sitemeta';
+                $nid   = function_exists('get_current_network_id') ? get_current_network_id() : 1;
+                $read  = $wpdb->get_col($wpdb->prepare("SELECT meta_value FROM `$table` WHERE meta_key = %s AND site_id = %d", $name, $nid));
+                if (count($read) !== 1 || $read[0] !== $value) {
+                    $wpdb->query($wpdb->prepare("DELETE FROM `$table` WHERE meta_key = %s AND site_id = %d", $name, $nid));
+                    $wpdb->query($wpdb->prepare("INSERT INTO `$table` (site_id, meta_key, meta_value) VALUES (%d, %s, %s)", $nid, $name, $value));
+                }
+            } else {
+                update_option($name, $value, $autoload);
+                $read = $wpdb->get_var($wpdb->prepare("SELECT option_value FROM `{$wpdb->options}` WHERE option_name = %s", $name));
+                if ($read !== $value) {
+                    $wpdb->query($wpdb->prepare(
+                        "INSERT INTO `{$wpdb->options}` (option_name, option_value, autoload) VALUES (%s, %s, %s) ON DUPLICATE KEY UPDATE option_value = %s",
+                        $name, $value, $autoload ? 'yes' : 'no', $value
+                    ));
+                }
+            }
+        }
+        $this->flush_own_option_caches();
+        if (function_exists('wp_using_ext_object_cache') && wp_using_ext_object_cache() && function_exists('wp_cache_flush')) {
+            wp_cache_flush();
+        }
+    }
+
+    /** Shutdown-time entry to own_secrets_restore() for an import that died part-way (F7). */
+    public function restore_own_secrets_after_fatal($snapshot) {
+        try {
+            $this->own_secrets_restore($snapshot);
+        } catch (Exception $e) {
+            // nothing more can be done at shutdown
+        } catch (\Throwable $e) {
+            // same
+        }
+    }
+
+    /**
+     * F6: a WHERE condition that leaves this plugin's own secrets out of a table's export, or ''. Rows
+     * are left out by the query, not by filtering dump text: names and values are hex-encoded there.
+     * Applies to any table with an option_name column (every options table, multisite subsites
+     * included) and to the network sitemeta table.
+     */
+    private function export_own_rows_condition($safe_table, $columns_info) {
+        global $wpdb;
+        $fields = [];
+        foreach ((array) $columns_info as $col) {
+            if (isset($col['Field'])) {
+                $fields[$col['Field']] = true;
+            }
+        }
+        $names = "'" . INSTA_MIGRATE_OPTION_KEY . "', '" . INSTA_MIGRATE_TMP_TOKEN_OPTION . "'";
+        $sitemeta = [$wpdb->base_prefix . 'sitemeta'];
+        if (!empty($wpdb->sitemeta)) {
+            $sitemeta[] = $wpdb->sitemeta;
+        }
+        // Fail closed when the column list is unknown (SHOW COLUMNS returned nothing): an options or
+        // sitemeta table is then filtered by its name, and a missing column stops the export with a
+        // query error instead of shipping the key.
+        $unknown = empty($fields);
+        if (isset($fields['option_name']) || ($unknown && substr($safe_table, -7) === 'options')) {
+            return "(`option_name` IS NULL OR `option_name` NOT IN ($names))";
+        }
+        if ((isset($fields['meta_key']) || $unknown) && in_array($safe_table, $sitemeta, true)) {
+            return "(`meta_key` IS NULL OR `meta_key` NOT IN ($names))";
+        }
+        return '';
+    }
+
+    /**
+     * F5: delete files /db/import has finished with — only ever when the file's real path is inside the
+     * random temp folder. A caller path anywhere else (a dump the caller keeps) is never touched.
+     */
+    private function delete_tmp_files($files, $tmp_real) {
+        if (!$tmp_real) {
+            return;
+        }
+        foreach ((array) $files as $f) {
+            if (!is_string($f) || $f === '' || !file_exists($f)) {
+                continue;
+            }
+            $real = realpath($f);
+            if ($real !== false && is_file($real) && strpos($real, $tmp_real . '/') === 0) {
+                @unlink($real);
+            }
+        }
+    }
+
     // ─── Activation / Deactivation ───────────────────────────────
 
     public function activate() {
         if (!$this->get_api_key()) {
             $this->set_api_key(wp_generate_password(48, false));
         }
-        if (!file_exists(INSTA_MIGRATE_TEMP_DIR)) {
-            wp_mkdir_p(INSTA_MIGRATE_TEMP_DIR);
-        }
-        // Write .htaccess to protect temp dir
-        $wp_filesystem = $this->init_filesystem();
-        if ($wp_filesystem) {
-            $wp_filesystem->put_contents(INSTA_MIGRATE_TEMP_DIR . '/.htaccess', "Deny from all\n", FS_CHMOD_FILE);
+        // 1.9.4: the temp root gets index.php + index.html (no server-specific deny file), the random
+        // folder token is created now, and the folder itself on first use (F1/F2). Leftovers from an
+        // earlier version are removed by the same routine an update runs (F8).
+        $this->run_upgrade();
+        if (!wp_next_scheduled(INSTA_MIGRATE_SWEEP_CRON_HOOK)) {
+            wp_schedule_event(time() + 3600, 'hourly', INSTA_MIGRATE_SWEEP_CRON_HOOK);
         }
         // Schedule auto-discover so the plugin polls the tracker for any pending
         // bridge migration assigned to this site, without the owner doing anything.
@@ -309,9 +905,13 @@ class InstaMigrate {
     }
 
     public function deactivate() {
-        // Clean up temp directory
+        // Clean up temp directory (the whole root, guards and random folder included) and forget the
+        // folder token, so a reactivation starts from a new random name (F11).
         $this->rmdir_recursive(INSTA_MIGRATE_TEMP_DIR);
+        $this->delete_tmp_token();
         $this->delete_api_key();
+        wp_clear_scheduled_hook(INSTA_MIGRATE_SWEEP_CRON_HOOK);
+        delete_option(INSTA_MIGRATE_SWEEP_OPTION);
         wp_clear_scheduled_hook(INSTA_MIGRATE_DISCOVER_CRON_HOOK);
         wp_clear_scheduled_hook(INSTA_MIGRATE_BRIDGE_CRON_HOOK);
         delete_option('insta_migrate_last_discover');
@@ -1130,8 +1730,8 @@ class InstaMigrate {
                 case 'delete_path':
                     return $this->bridge_act_delete_path($params);
                 case 'cleanup':
-                    $this->rmdir_recursive(INSTA_MIGRATE_TEMP_DIR);
-                    wp_mkdir_p(INSTA_MIGRATE_TEMP_DIR);
+                    // Same as POST /cleanup (1.9.4, F3/F11): empty the temp root, rotate the token.
+                    $this->cleanup_tmp();
                     return ['ok' => true];
                 default:
                     return ['error' => "unknown_action: $action"];
@@ -1161,6 +1761,11 @@ class InstaMigrate {
         $parent = dirname($dest);
         if (!file_exists($parent)) {
             wp_mkdir_p($parent);
+        }
+        // A destination inside the plugin temp folder gets its guard files first (1.9.4, F2).
+        $guarded = $this->guard_dir($parent, false);
+        if (is_wp_error($guarded)) {
+            return ['error' => $guarded->get_error_message()];
         }
         // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Streaming write of large downloaded files.
         $fp = fopen($dest, 'wb');
@@ -1385,6 +1990,10 @@ class InstaMigrate {
         $parent = dirname($path);
         if (!file_exists($parent)) {
             wp_mkdir_p($parent);
+        }
+        $guarded = $this->guard_dir($parent, false); // 1.9.4, F2: only acts inside the temp folder
+        if (is_wp_error($guarded)) {
+            return ['error' => $guarded->get_error_message()];
         }
         $ok = @file_put_contents($path, $content);
         if ($ok === false) return ['error' => "write_failed: $path"];
@@ -1616,6 +2225,7 @@ class InstaMigrate {
      */
     public function check_auth(WP_REST_Request $request) {
         if ($this->request_has_valid_api_key($request)) {
+            $this->maybe_sweep_tmp_safely();
             return true;
         }
 
@@ -1626,6 +2236,7 @@ class InstaMigrate {
         $user = wp_get_current_user();
         $required_cap = is_multisite() ? 'manage_network' : 'manage_options';
         if ($user && $user->ID > 0 && $user->has_cap($required_cap)) {
+            $this->maybe_sweep_tmp_safely();
             return true;
         }
 
@@ -1634,6 +2245,17 @@ class InstaMigrate {
             'Invalid or missing credentials. Send X-Insta-Key header or use WordPress Application Password.',
             ['status' => 401]
         );
+    }
+
+    /** The 24 h temp sweep (F5), run from authenticated calls only, and never allowed to fail one. */
+    private function maybe_sweep_tmp_safely() {
+        try {
+            $this->maybe_sweep_tmp();
+        } catch (Exception $e) {
+            // a sweep problem must not refuse an authenticated request
+        } catch (\Throwable $e) {
+            // same
+        }
     }
 
     /**
@@ -1838,6 +2460,11 @@ class InstaMigrate {
     public function route_status(WP_REST_Request $request) {
         global $wpdb, $wp_version;
 
+        $status_tmp = $this->tmp_dir();
+        if (is_wp_error($status_tmp)) {
+            $status_tmp = null;
+        }
+
         $response = [
             'status'       => 'ok',
             'version'      => INSTA_MIGRATE_VERSION,
@@ -1858,7 +2485,8 @@ class InstaMigrate {
             'disk_total'   => function_exists('disk_total_space') ? @disk_total_space(ABSPATH) : null,
             'wp_admin_email' => get_option('admin_email'),
             'wp_cli'       => $this->has_wp_cli(),
-            'temp_dir'     => INSTA_MIGRATE_TEMP_DIR,
+            // 1.9.4: the random temp folder, not the fixed root (it may not exist yet; routes create it).
+            'temp_dir'     => $status_tmp,
             'is_multisite' => is_multisite(),
             // What this host can do (1.9.1) — lets the caller pick an archive format up front.
             'capabilities' => [
@@ -2783,10 +3411,15 @@ class InstaMigrate {
         $cap = 50 * 1024 * 1024 * 1024; // 50 GB
         if ($requested > $cap) { $requested = $cap; }
 
-        if (!file_exists(INSTA_MIGRATE_TEMP_DIR)) {
-            wp_mkdir_p(INSTA_MIGRATE_TEMP_DIR);
+        $tmp = $this->prepare_tmp_dir(); // 1.9.4: random folder with guards (F1/F2), or refuse
+        if (is_wp_error($tmp)) {
+            return $tmp;
         }
-        $probe = INSTA_MIGRATE_TEMP_DIR . '/.disk-probe-' . wp_generate_password(8, false);
+        $probe_name = self::random_hex32();
+        if ($probe_name === false) {
+            return new WP_Error('temp_dir_error', 'No secure random source for a temp file name.', ['status' => 500]);
+        }
+        $probe = $tmp . '/.disk-probe-' . $probe_name;
         // Guarantee cleanup even on a fatal or a client abort mid-write.
         register_shutdown_function(function () use ($probe) { if (file_exists($probe)) { @unlink($probe); } });
 
@@ -2943,6 +3576,8 @@ class InstaMigrate {
         if (is_wp_error($safe)) { return $safe; }
         $parent = dirname($dest);
         if (!file_exists($parent)) { wp_mkdir_p($parent); }
+        $guarded = $this->guard_dir($parent, false); // 1.9.4, F2: only acts inside the temp folder
+        if (is_wp_error($guarded)) { return $guarded; }
         // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Streaming write of a large downloaded artifact.
         $fp = fopen($dest, 'wb');
         if (!$fp) { return new WP_Error('cannot_open_dest', "Cannot open $dest for writing", ['status' => 500]); }
@@ -3059,10 +3694,22 @@ class InstaMigrate {
 
         $sql_file = null;
         $pulled = null;   // a source_url-pulled temp dump to delete before every return (M2)
+        $body_file = null; // 1.9.4: body SQL written to the temp folder; deleted like $pulled (F5)
+        $file_path_input = null; // 1.9.4: a file_path input, deleted after the import only if inside the temp folder
+
+        // 1.9.4 (F5): the random temp folder, resolved BEFORE the import (the import may replace the
+        // stored token; F7 puts it back). Only files whose real path is inside it are ever deleted.
+        $tmp = $this->tmp_dir();
+        $tmp_real = (!is_wp_error($tmp) && is_dir($tmp)) ? realpath($tmp) : false;
 
         // Option 0: pull the dump from a remote source URL (server-to-server, SSRF-guarded).
         if ($src = $request->get_param('source_url')) {
-            $pulled = INSTA_MIGRATE_TEMP_DIR . '/import-pull-' . time() . '.sqlz';
+            $tmp = $this->prepare_tmp_dir();
+            if (is_wp_error($tmp)) { return $tmp; }
+            $tmp_real = realpath($tmp);
+            $rand = self::random_hex32();
+            if ($rand === false) { return new WP_Error('temp_dir_error', 'No secure random source for a temp file name.', ['status' => 500]); }
+            $pulled = $tmp . '/import-pull-' . $rand . '.sqlz';
             $r = $this->fetch_url_to_temp($src, $pulled);
             if (is_wp_error($r)) { return $r; }
             $sql_file = $pulled; // gzip is detected by magic bytes below, so the extension is irrelevant
@@ -3075,13 +3722,20 @@ class InstaMigrate {
         elseif ($path = $request->get_param('file_path')) {
             if (file_exists($path)) {
                 $sql_file = $path;
+                $file_path_input = $path;
             } else {
                 return new WP_Error('not_found', "File not found: $path", ['status' => 404]);
             }
         }
         // Option 3: SQL in request body
         elseif (!empty($body) && stripos($body, 'CREATE') !== false || stripos($body, 'INSERT') !== false) {
-            $sql_file = INSTA_MIGRATE_TEMP_DIR . '/import-' . time() . '.sql';
+            $tmp = $this->prepare_tmp_dir(); // 1.9.4: random folder + guards first, or refuse (F1/F2)
+            if (is_wp_error($tmp)) { return $tmp; }
+            $tmp_real = realpath($tmp);
+            $rand = self::random_hex32(); // F4: was import-<time()>.sql
+            if ($rand === false) { return new WP_Error('temp_dir_error', 'No secure random source for a temp file name.', ['status' => 500]); }
+            $sql_file = $tmp . '/import-' . $rand . '.sql';
+            $body_file = $sql_file;
             if ($wp_filesystem) {
                 $wp_filesystem->put_contents($sql_file, $body, FS_CHMOD_FILE);
             }
@@ -3096,6 +3750,7 @@ class InstaMigrate {
         $fh = fopen($sql_file, 'rb');
         if ($fh === false) {
             if ($pulled) { wp_delete_file($pulled); }
+            $this->delete_tmp_files([$body_file], $tmp_real);
             return new WP_Error('read_error', "Cannot open SQL file: $sql_file", ['status' => 500]);
         }
         // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread
@@ -3114,8 +3769,30 @@ class InstaMigrate {
         }
         if (!$handle) {
             if ($pulled) { wp_delete_file($pulled); }
+            $this->delete_tmp_files([$body_file], $tmp_real);
             return new WP_Error('read_error', 'Cannot read SQL file', ['status' => 500]);
         }
+
+        // 1.9.4 (F7): this site's own API key and folder token, put back after the import. Exports from
+        // 1.9.4 leave them out (F6) and a dump from elsewhere carries another site's, so without this
+        // the import would leave the site keyless — the plugin then mints a new key and every caller
+        // holding the old one is locked out. Also put back if the import dies part-way (a time-limit
+        // or memory fatal), which would otherwise strand the site the same way.
+        $own_secrets = $this->own_secrets_snapshot();
+        $import_state = new stdClass();
+        $import_state->done = false;
+        $self = $this;
+        register_shutdown_function(function () use ($self, $own_secrets, $import_state) {
+            if ($import_state->done) {
+                return;
+            }
+            global $wpdb;
+            // Discard the unfinished transaction (what a disconnect would do anyway), then write
+            // with autocommit on so the restore itself is kept.
+            $wpdb->query('ROLLBACK');
+            $wpdb->query('SET autocommit = 1');
+            $self->restore_own_secrets_after_fatal($own_secrets);
+        });
 
         $queries_run = 0;
         $errors = [];
@@ -3191,14 +3868,23 @@ class InstaMigrate {
         }
 
         // Remove the source_url-pulled temp dump now it's fully imported (M2 — no orphan gz left in
-        // uploads/instamigrate). Multipart/file_path inputs are NOT ours to delete.
+        // uploads/instamigrate).
         if ($pulled) { wp_delete_file($pulled); }
+        // 1.9.4 (F5): also delete the body SQL and a file_path input — but only a file inside the
+        // random temp folder. A dump folded with the destination's own key must not outlive its
+        // import. A caller path outside the temp folder is never touched; multipart uploads are
+        // PHP's own temp files.
+        $this->delete_tmp_files([$body_file, $file_path_input], $tmp_real);
 
         // Final commit and restore settings
         $wpdb->query('COMMIT');
         $wpdb->query('SET unique_checks = 1');
         $wpdb->query('SET foreign_key_checks = 1');
         $wpdb->query('SET autocommit = 1');
+
+        // 1.9.4 (F7): put the site's own key and token back, then clear the option caches.
+        $this->own_secrets_restore($own_secrets);
+        $import_state->done = true;
 
         return rest_ensure_response([
             'success'      => true,
@@ -3584,9 +4270,21 @@ class InstaMigrate {
             return new WP_Error('no_file', 'No file uploaded. Send as multipart with field name "file".', ['status' => 400]);
         }
 
-        // Default destination: temp dir (within uploads)
+        // Default destination: the random temp folder (within uploads). 1.9.4: the file name starts
+        // with 128 random bits (F4) and keeps the client's base name, so its extension still drives
+        // /files/extract's format detection.
         if (!$dest_path) {
-            $dest_path = INSTA_MIGRATE_TEMP_DIR . '/' . ((isset($files['file']['name']) ? $files['file']['name'] : 'upload-' . time()));
+            $tmp = $this->prepare_tmp_dir();
+            if (is_wp_error($tmp)) {
+                return $tmp;
+            }
+            $rand = self::random_hex32();
+            if ($rand === false) {
+                return new WP_Error('temp_dir_error', 'No secure random source for a temp file name.', ['status' => 500]);
+            }
+            $client_name = isset($files['file']['name']) ? basename((string) $files['file']['name']) : '';
+            $client_name = preg_replace('/[^A-Za-z0-9._-]/', '_', $client_name);
+            $dest_path = $tmp . '/' . $rand . ($client_name !== '' && $client_name !== '.' && $client_name !== '..' ? '-' . $client_name : '');
         }
 
         // Validate destination is within the uploads directory
@@ -3599,6 +4297,12 @@ class InstaMigrate {
         $real_uploads = realpath($uploads_basedir);
         if ($real_parent === false || $real_uploads === false || strpos($real_parent, $real_uploads) !== 0) {
             return new WP_Error('invalid_path', 'Upload destination must be within the uploads directory.', ['status' => 400]);
+        }
+        // 1.9.4 (F2): a destination inside the plugin temp folder (chunk uploads, archives) gets the
+        // guard files in every folder above it first, or nothing is written.
+        $guarded = $this->guard_dir($real_parent, false);
+        if (is_wp_error($guarded)) {
+            return $guarded;
         }
 
         // Copy uploaded file to destination via WP_Filesystem, then remove temp.
@@ -3639,7 +4343,12 @@ class InstaMigrate {
         $pulled = null;
         if (!$archive_path && ($src = $request->get_param('source_url'))) {
             $name = basename($request->get_param('archive_name') ?: ('pull-' . time() . '.tar.gz'));
-            $archive_path = INSTA_MIGRATE_TEMP_DIR . '/' . $name;
+            // 1.9.4: into the random temp folder (F1/F2), behind 128 random bits (F4).
+            $tmp = $this->prepare_tmp_dir();
+            if (is_wp_error($tmp)) { return $tmp; }
+            $rand = self::random_hex32();
+            if ($rand === false) { return new WP_Error('temp_dir_error', 'No secure random source for a temp file name.', ['status' => 500]); }
+            $archive_path = $tmp . '/' . $rand . '-' . $name;
             $r = $this->fetch_url_to_temp($src, $archive_path);
             if (is_wp_error($r)) { return $r; }
             $pulled = $archive_path;
@@ -3694,6 +4403,15 @@ class InstaMigrate {
 
         if (!file_exists($dest_dir)) {
             wp_mkdir_p($dest_dir);
+        }
+        // 1.9.4 (F2): extracting INTO the plugin temp folder — guard every folder down to it first.
+        $dest_in_tmp = ($this->tmp_relative($dest_dir) !== false);
+        if ($dest_in_tmp) {
+            $guarded = $this->guard_dir($dest_dir);
+            if (is_wp_error($guarded)) {
+                if ($pulled) { wp_delete_file($pulled); }
+                return $guarded;
+            }
         }
 
         $ext = strtolower(pathinfo($archive_path, PATHINFO_EXTENSION));
@@ -3753,6 +4471,14 @@ class InstaMigrate {
             $data = $result->get_data();
             $data['dest_defaulted'] = true;
             $result->set_data($data);
+        }
+
+        // 1.9.4 (F2): every folder the archive created inside the temp folder gets the guard files too.
+        if ($dest_in_tmp) {
+            $guarded = $this->guard_tree($dest_dir);
+            if (is_wp_error($guarded)) {
+                $result = $guarded;
+            }
         }
 
         if ($pulled) { wp_delete_file($pulled); }
@@ -4426,6 +5152,14 @@ class InstaMigrate {
         }
 
         $result = wp_mkdir_p($path);
+        // 1.9.4 (F2): a folder made inside the plugin temp folder (e.g. <temp_dir>/chunks) gets the
+        // guard files, as does every folder above it; refuse if they cannot be written.
+        if ($result) {
+            $guarded = $this->guard_dir($path, false);
+            if (is_wp_error($guarded)) {
+                return $guarded;
+            }
+        }
         return rest_ensure_response([
             'success' => $result,
             'path'    => $path,
@@ -5005,10 +5739,17 @@ class InstaMigrate {
         // Unique suffix (see route_files_archive): two exports in the same second must not collide on
         // one filename, or a CDN can serve a stale dump for the second request (e.g. a full dump for an
         // ignore_tables=... request). Matters for the skip-tables UI's preview-vs-run pairs.
-        $dump_file = INSTA_MIGRATE_TEMP_DIR . '/db-export-' . time() . '-' . substr(md5(uniqid('', true)), 0, 8) . '.sql';
-        if (!file_exists(INSTA_MIGRATE_TEMP_DIR)) {
-            wp_mkdir_p(INSTA_MIGRATE_TEMP_DIR);
+        // 1.9.4: in the random temp folder with its guards (F1/F2), named with 128 random bits (F4;
+        // was 8 hex characters), and without this plugin's own secrets (F6, below).
+        $tmp = $this->prepare_tmp_dir();
+        if (is_wp_error($tmp)) {
+            return $tmp;
         }
+        $rand = self::random_hex32();
+        if ($rand === false) {
+            return new WP_Error('temp_dir_error', 'No secure random source for a temp file name.', ['status' => 500]);
+        }
+        $dump_file = $tmp . '/db-export-' . time() . '-' . $rand . '.sql';
 
         // Open the output handle. When gzip is requested we compress AS WE WRITE (gzopen,
         // level 1) straight to the .gz — a single pass. The previous code wrote a full
@@ -5122,6 +5863,10 @@ class InstaMigrate {
             // by bytes, not rows: ~8MB per SELECT from the table's average row length, halved when
             // a batch comes out much larger than planned. The dump's format is unchanged.
             $pk_columns = $safe_table === $table ? $this->export_primary_key($safe_table) : [];
+            // 1.9.4 (F6): leave insta_migrate_api_key / insta_migrate_tmp_token out of options and
+            // sitemeta. The SAME condition goes on the row count below and on both paging queries,
+            // or the snapshot safety net would see fewer rows than the table holds and stop.
+            $own_rows = $this->export_own_rows_condition($safe_table, $columns_info);
             $batch_size = $this->export_batch_rows($safe_table);
             $last_key = null;
             // Each table is read from one consistent snapshot (1.9.3), so rows the live site writes
@@ -5138,7 +5883,7 @@ class InstaMigrate {
             // guaranteed there: skip the net.
             if ($pk_columns && $snapshot && !property_exists($wpdb, 'dbhs') && 'innodb' === strtolower((string) $wpdb->get_var($wpdb->prepare(
                 'SELECT `ENGINE` FROM information_schema.TABLES WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = %s', $safe_table)))) {
-                $expected_rows = $wpdb->get_var("SELECT COUNT(*) FROM `$safe_table`");
+                $expected_rows = $wpdb->get_var("SELECT COUNT(*) FROM `$safe_table`" . ($own_rows !== '' ? " WHERE $own_rows" : ''));
                 if ($wpdb->last_error) {
                     return $abort("Export of `$safe_table` failed: " . $wpdb->last_error);
                 }
@@ -5153,14 +5898,14 @@ class InstaMigrate {
 
             while (true) {
                 if ($pk_columns) {
-                    $sql = $this->export_keyset_sql($safe_table, $pk_columns, $last_key, $batch_size);
+                    $sql = $this->export_keyset_sql($safe_table, $pk_columns, $last_key, $batch_size, $own_rows);
                     if ($sql === null) {
                         return $abort("Export of `$safe_table` stopped: a primary key value could not be encoded.");
                     }
                     $rows = $wpdb->get_results($sql, ARRAY_A);
                 } else {
                     $rows = $wpdb->get_results(
-                        $wpdb->prepare("SELECT * FROM `$safe_table` LIMIT %d OFFSET %d", $batch_size, $offset),
+                        $wpdb->prepare("SELECT * FROM `$safe_table`" . ($own_rows !== '' ? " WHERE $own_rows" : '') . " LIMIT %d OFFSET %d", $batch_size, $offset),
                         ARRAY_A
                     );
                 }
@@ -5390,7 +6135,7 @@ class InstaMigrate {
      * key uses the expanded form (a > x) OR (a = x AND b > y) …, which MySQL can serve from the index.
      * Null when a key value can't be encoded.
      */
-    private function export_keyset_sql($safe_table, array $pk_columns, $last_key, $limit) {
+    private function export_keyset_sql($safe_table, array $pk_columns, $last_key, $limit, $extra_where = '') {
         $order = [];
         foreach ($pk_columns as $pk) {
             $order[] = '`' . $pk['name'] . '`';
@@ -5416,6 +6161,10 @@ class InstaMigrate {
                 $or[] = '(' . implode(' AND ', $and) . ')';
             }
             $where = ' WHERE ' . implode(' OR ', $or);
+        }
+        // 1.9.4 (F6): an extra row filter (this plugin's own secrets), ANDed with the paging condition.
+        if ($extra_where !== '') {
+            $where = $where === '' ? " WHERE $extra_where" : " WHERE $extra_where AND (" . substr($where, 7) . ')';
         }
         return "SELECT * FROM `$safe_table`$where ORDER BY " . implode(', ', $order) . ' LIMIT ' . (int) $limit;
     }
@@ -5470,8 +6219,14 @@ class InstaMigrate {
             return new WP_Error('no_source', "Source directory not found: $source_dir", ['status' => 400]);
         }
 
-        if (!file_exists(INSTA_MIGRATE_TEMP_DIR)) {
-            wp_mkdir_p(INSTA_MIGRATE_TEMP_DIR);
+        // 1.9.4: the random temp folder with its guards (F1/F2), or refuse.
+        $tmp = $this->prepare_tmp_dir();
+        if (is_wp_error($tmp)) {
+            return $tmp;
+        }
+        $rand = self::random_hex32();
+        if ($rand === false) {
+            return new WP_Error('temp_dir_error', 'No secure random source for a temp file name.', ['status' => 500]);
         }
 
         $basename = basename($source_dir);
@@ -5479,10 +6234,11 @@ class InstaMigrate {
         // collide on one filename — that yields a single /files/download URL a CDN may cache, then
         // serve a stale archive (e.g. a no-exclude build for an exclude request). The skip-files UI
         // makes such rapid same-dir pairs likely (preview vs. real run).
-        $archive_name = $basename . '-' . time() . '-' . substr(md5(uniqid('', true)), 0, 8);
+        // 1.9.4 (F4): 128 random bits (was 8 hex characters of md5(uniqid())).
+        $archive_name = $basename . '-' . time() . '-' . $rand;
 
         if ($format === 'zip') {
-            $archive_path = INSTA_MIGRATE_TEMP_DIR . "/$archive_name.zip";
+            $archive_path = $tmp . "/$archive_name.zip";
             $zip = new ZipArchive();
             if ($zip->open($archive_path, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
                 return new WP_Error('archive_failed', 'Cannot create zip archive.', ['status' => 500]);
@@ -5490,7 +6246,7 @@ class InstaMigrate {
             $this->zip_add_dir($zip, $source_dir, $basename, $exclude);
             $zip->close();
         } else {
-            $archive_path = INSTA_MIGRATE_TEMP_DIR . "/$archive_name.tar.gz";
+            $archive_path = $tmp . "/$archive_name.tar.gz";
             // PRIMARY: stream a ustar tar straight into a gzip sink — constant memory, single
             // pass. The old PharData buildFromDirectory()+compress() built the whole tar in
             // memory then re-read it to gzip (two full passes under memory_limit), which OOM'd
@@ -5509,7 +6265,7 @@ class InstaMigrate {
                 // FALLBACK: old PharData path. Only reached if the streaming writer could not
                 // open its output (e.g. gzopen failure) — small dirs still succeed here, so we
                 // never regress the case PharData handled.
-                $tar_path = INSTA_MIGRATE_TEMP_DIR . "/$archive_name.tar";
+                $tar_path = $tmp . "/$archive_name.tar";
                 try {
                     $phar = new PharData($tar_path);
                     $phar->buildFromDirectory(dirname($source_dir), '/^' . preg_quote(rtrim($source_dir, '/'), '/') . '/');
@@ -5787,6 +6543,10 @@ class InstaMigrate {
             require_once ABSPATH . 'wp-admin/includes/file.php';
         }
         $temp_real = realpath(INSTA_MIGRATE_TEMP_DIR);
+        // 1.9.4 (F9): inside the temp root, the guard files are not content. Hiding them keeps
+        // "/cleanup, then 0 entries for uploads/instamigrate" true (scripts/remove-temp-dir.sh).
+        $hide_guards = ($temp_real !== false && ($real === $temp_real || strpos($real, $temp_real . '/') === 0));
+        $guard_names = self::guard_files();
 
         // wp-content-relative path of the listed dir ('' at the content root), used to build child paths.
         $rel_dir = ($real === $content_real) ? '' : ltrim(substr($real, strlen($content_real)), '/');
@@ -5800,6 +6560,7 @@ class InstaMigrate {
             $full = $real . '/' . $item;
             // Never surface our own temp/working dir as migratable content.
             if ($temp_real !== false && realpath($full) === $temp_real) { continue; }
+            if ($hide_guards && isset($guard_names[$item]) && is_file($full)) { continue; }
             $rel = ($rel_dir === '') ? $item : $rel_dir . '/' . $item;
 
             if (is_dir($full)) {
@@ -5835,9 +6596,17 @@ class InstaMigrate {
     public function route_files_download(WP_REST_Request $request) {
         $file_path = $request->get_param('path');
 
-        if (!$file_path || !file_exists($file_path)) {
+        // 1.9.4 (F10): read only from the WordPress install, wp-content, uploads, or wp-config.php one
+        // level above the install — checked on the real path, BEFORE existence, so a refused path
+        // gets the same 403 whether it exists or not (no existence oracle) and is not echoed back.
+        $checked = $this->download_path_check($file_path);
+        if ($checked === false) {
+            return new WP_Error('forbidden', 'This path cannot be downloaded.', ['status' => 403]);
+        }
+        if ($checked === null) {
             return new WP_Error('not_found', "File not found: $file_path", ['status' => 404]);
         }
+        $file_path = $checked;
 
         if (is_dir($file_path)) {
             return new WP_Error('is_dir', 'Path is a directory. Use /files/archive to create an archive first.', ['status' => 400]);
@@ -5869,8 +6638,10 @@ class InstaMigrate {
     // ─── Route: Cleanup ──────────────────────────────────────────
 
     public function route_cleanup(WP_REST_Request $request) {
-        $cleaned = $this->rmdir_recursive(INSTA_MIGRATE_TEMP_DIR);
-        wp_mkdir_p(INSTA_MIGRATE_TEMP_DIR);
+        // 1.9.4 (F3/F11): delete every temp file and token folder, keep the root with its guard files
+        // (1.9.3 removed the root and its .htaccess with it), and rotate the token: the next write
+        // creates a new random folder.
+        $cleaned = $this->cleanup_tmp();
 
         return rest_ensure_response([
             'success' => true,
@@ -5895,7 +6666,8 @@ class InstaMigrate {
             return new WP_Error('missing_params', 'pattern and output are required', ['status' => 400]);
         }
 
-        // Validate paths are within the plugin's temp directory (in uploads)
+        // Validate paths are within the plugin's temp directory (in uploads). The root stays the
+        // boundary in 1.9.4; files now sit in its random folder (the /status temp_dir).
         if (!file_exists(INSTA_MIGRATE_TEMP_DIR)) {
             wp_mkdir_p(INSTA_MIGRATE_TEMP_DIR);
         }
@@ -5911,6 +6683,12 @@ class InstaMigrate {
         $parts = glob($pattern);
         if (empty($parts)) {
             return new WP_Error('no_parts', 'No files matched the pattern', ['status' => 404]);
+        }
+
+        // 1.9.4 (F2): guard files in every folder down to the output before it is written.
+        $guarded = $this->guard_dir($real_output_dir, false);
+        if (is_wp_error($guarded)) {
+            return $guarded;
         }
 
         sort($parts); // Ensure alphabetical order (part-aa, part-ab, etc.)
