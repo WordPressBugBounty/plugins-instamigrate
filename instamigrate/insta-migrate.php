@@ -3,7 +3,7 @@
  * Plugin Name: InstaMigrate
  * Plugin URI: https://wordpress.org/plugins/instamigrate/
  * Description: Migration helper for WordPress site transfers. Provides secure REST API endpoints for database import, file transfer, and search-replace. REMOVE THIS PLUGIN AFTER MIGRATION.
- * Version: 1.9.4
+ * Version: 1.9.5
  * Author: InstaWP
  * Author URI: https://instawp.com/
  * License: MIT
@@ -17,7 +17,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('INSTA_MIGRATE_VERSION', '1.9.4');
+define('INSTA_MIGRATE_VERSION', '1.9.5');
 define('INSTA_MIGRATE_OPTION_KEY', 'insta_migrate_api_key');
 // The temp ROOT. Since 1.9.4 nothing is written here directly: every temp file lives in a
 // per-site random folder below it, instamigrate-tmp-<token>/ (see tmp_dir()). This constant names
@@ -2194,6 +2194,12 @@ class InstaMigrate {
         register_rest_route($namespace, '/theme/activate', [
             'methods'             => 'POST',
             'callback'            => [$this, 'theme_activate'],
+            'permission_callback' => [$this, 'check_auth'],
+        ]);
+
+        register_rest_route($namespace, '/self-update', [
+            'methods'             => 'POST',
+            'callback'            => [$this, 'self_update'],
             'permission_callback' => [$this, 'check_auth'],
         ]);
 
@@ -7259,6 +7265,14 @@ class InstaMigrate {
         $real = realpath( $target );
 
         if ( ! $real ) {
+            // Under open_basedir, is_link() and realpath() both answer false for a link that points
+            // outside the allowed paths, which is indistinguishable from "nothing there". The parent
+            // listing is the one view that still shows the entry, so use it to tell the two apart
+            // and report the refusal instead of a clean no-op.
+            $siblings = @scandir( dirname( $target ) );
+            if ( is_array( $siblings ) && in_array( basename( $target ), $siblings, true ) ) {
+                return new WP_Error( 'symlinked_path', 'Refusing to touch a cache path that resolves outside wp-content: ' . $relative );
+            }
             return false; // Nothing there — not an error, the cache simply does not exist yet.
         }
         // Prefix check on the RESOLVED path, so a symlinked cache dir pointing out of wp-content
@@ -7763,6 +7777,142 @@ class InstaMigrate {
                 // about to move core, so a mismatch here is not an error.
                 'theme_requires_wp' => $now->get( 'RequiresWP' ) ?: null,
                 'message'        => 'Activated theme "' . $stylesheet . '" on ' . $sites_switched . ' site(s).',
+            ] );
+        } catch (\Exception $e) {
+            return new WP_Error( 'exception', $e->getMessage(), [ 'status' => 500 ] );
+        } catch (\Throwable $e) {
+            return new WP_Error( 'exception', $e->getMessage(), [ 'status' => 500 ] );
+        }
+    }
+
+    /**
+     * Update this plugin in place from wordpress.org with core's Plugin_Upgrader (1.9.5).
+     *
+     * Why: the only other way to raise an installed copy is deactivate -> delete -> reinstall over
+     * WP-core REST. That needs an application password, drops the API key (deactivate() deletes it)
+     * and can end with the plugin removed and not reinstalled. Here no deactivation hook fires, so
+     * the API key, temp token and crons are kept, and the plugin's own key is the only credential.
+     *
+     * Guarantees:
+     *  - the package comes from wordpress.org only (plugin API download_link, else the fixed
+     *    downloads.wordpress.org URL); the caller cannot supply a URL;
+     *  - raise-only: a package that is not newer than the running version is skipped, checked on
+     *    the unpacked package itself before the old directory is touched;
+     *  - the update lands in the directory this plugin runs from (instamigrate/ or insta-migrate/).
+     *    A second copy in the other directory fatals every route ("Cannot redeclare class");
+     *  - the old files are backed up first and restored if the copy fails.
+     *
+     * Body: {"force_fallback":true} skips the plugin API and uses the fixed URL (diagnostic).
+     */
+    public function self_update( WP_REST_Request $request ) {
+        try {
+            global $wp_version, $wp_filesystem;
+            if ( version_compare( $wp_version, '5.5', '<' ) ) {
+                return new WP_Error( 'unsupported_wp_version', 'Self-update needs WordPress 5.5 or newer.', [ 'status' => 500 ] );
+            }
+            require_once ABSPATH . 'wp-admin/includes/file.php';
+            require_once ABSPATH . 'wp-admin/includes/plugin.php';
+            require_once ABSPATH . 'wp-admin/includes/plugin-install.php';
+            require_once ABSPATH . 'wp-admin/includes/class-wp-upgrader.php';
+            if ( ! class_exists( 'Plugin_Upgrader' ) ) {
+                require_once ABSPATH . 'wp-admin/includes/class-plugin-upgrader.php';
+            }
+            if ( ! class_exists( 'Automatic_Upgrader_Skin' ) ) {
+                require_once ABSPATH . 'wp-admin/includes/class-automatic-upgrader-skin.php';
+            }
+            if ( ! $this->init_filesystem() || 'direct' !== get_filesystem_method() ) {
+                return new WP_Error( 'fs_credentials_required', 'Filesystem credentials required — this host cannot update plugins over the REST API.', [ 'status' => 500 ] );
+            }
+
+            $current  = INSTA_MIGRATE_VERSION;
+            $package  = 'https://downloads.wordpress.org/plugin/instamigrate.zip';
+            $source   = 'fallback_url';
+            $api      = plugins_api( 'plugin_information', [ 'slug' => 'instamigrate', 'fields' => [ 'sections' => false ] ] );
+            if ( empty( $request->get_param( 'force_fallback' ) ) && ! is_wp_error( $api ) && ! empty( $api->download_link ) && ! empty( $api->version ) ) {
+                if ( version_compare( $api->version, $current, '<=' ) ) {
+                    return rest_ensure_response( [ 'success' => true, 'skipped' => true, 'previous_version' => $current, 'current_version' => $current, 'message' => 'Already at or above the wordpress.org release (' . $api->version . ').' ] );
+                }
+                $package = $api->download_link;
+                $source  = 'plugins_api';
+            }
+
+            $self_dir  = untrailingslashit( dirname( __FILE__ ) );
+            $self_base = basename( $self_dir );
+            $main      = basename( __FILE__ );
+
+            $backup = WP_CONTENT_DIR . '/upgrade/instamigrate-backup-' . wp_generate_password( 8, false );
+            if ( ! wp_mkdir_p( $backup ) || is_wp_error( copy_dir( $self_dir, $backup ) ) ) {
+                return new WP_Error( 'backup_failed', 'Could not back up the current plugin files; nothing was changed.', [ 'status' => 500 ] );
+            }
+
+            // Runs BEFORE the old directory is cleared: validate the package, refuse a non-newer
+            // version, and rename the unpacked folder to the directory this plugin runs from.
+            // Plugin_Upgrader::install() returns a bare false when this filter rejects the package
+            // (the WP_Error only reaches the skin), so the rejection is kept here by reference.
+            $rejected = null;
+            $filter = function ( $src, $remote_source = '' ) use ( $self_base, $main, $current, &$rejected ) {
+                global $wp_filesystem;
+                if ( is_wp_error( $src ) ) {
+                    return $src;
+                }
+                $file = trailingslashit( $src ) . $main;
+                if ( ! file_exists( $file ) ) {
+                    $rejected = new WP_Error( 'bad_package', 'Package does not contain ' . $main . '.' );
+                    return $rejected;
+                }
+                $data = get_file_data( $file, [ 'Version' => 'Version' ] );
+                if ( empty( $data['Version'] ) || version_compare( $data['Version'], $current, '<=' ) ) {
+                    $rejected = new WP_Error( 'not_newer', 'Package version ' . ( ! empty( $data['Version'] ) ? $data['Version'] : '?' ) . ' is not newer than ' . $current . '.' );
+                    return $rejected;
+                }
+                $target = trailingslashit( $remote_source ) . $self_base;
+                if ( untrailingslashit( $src ) !== $target ) {
+                    if ( ! $wp_filesystem->move( untrailingslashit( $src ), $target, true ) ) {
+                        $rejected = new WP_Error( 'rename_failed', 'Could not rename the unpacked package folder.' );
+                        return $rejected;
+                    }
+                    return trailingslashit( $target );
+                }
+                return $src;
+            };
+            add_filter( 'upgrader_source_selection', $filter, 5, 2 );
+            $upgrader = new \Plugin_Upgrader( new \Automatic_Upgrader_Skin() );
+            $result   = $upgrader->install( $package, [ 'overwrite_package' => true ] );
+            remove_filter( 'upgrader_source_selection', $filter, 5 );
+            if ( ! is_wp_error( $result ) && ! $result && $rejected ) {
+                $result = $rejected;
+            }
+
+            if ( is_wp_error( $result ) && 'not_newer' === $result->get_error_code() ) {
+                $wp_filesystem->delete( $backup, true );
+                return rest_ensure_response( [ 'success' => true, 'skipped' => true, 'previous_version' => $current, 'current_version' => $current, 'package_source' => $source, 'message' => $result->get_error_message() ] );
+            }
+            if ( is_wp_error( $result ) || ! $result ) {
+                $restored = null;
+                if ( ! file_exists( $self_dir . '/' . $main ) ) {
+                    wp_mkdir_p( $self_dir );
+                    $restored = ! is_wp_error( copy_dir( $backup, $self_dir ) ) && file_exists( $self_dir . '/' . $main );
+                }
+                $wp_filesystem->delete( $backup, true );
+                return new WP_Error( 'update_failed', is_wp_error( $result ) ? $result->get_error_message() : 'Update did not complete.', [ 'status' => 500, 'restored' => $restored ] );
+            }
+
+            $wp_filesystem->delete( $backup, true );
+            wp_clean_plugins_cache();
+            if ( function_exists( 'wp_opcache_invalidate' ) ) {
+                wp_opcache_invalidate( __FILE__, true );
+            }
+            $data = get_file_data( __FILE__, [ 'Version' => 'Version' ] );
+            $new  = ! empty( $data['Version'] ) ? $data['Version'] : null;
+            return rest_ensure_response( [
+                'success'          => true,
+                'skipped'          => false,
+                'verified'         => ( null !== $new && version_compare( $new, $current, '>' ) ),
+                'previous_version' => $current,
+                'current_version'  => $new,
+                'plugin_file'      => plugin_basename( __FILE__ ),
+                'active'           => is_plugin_active( plugin_basename( __FILE__ ) ),
+                'package_source'   => $source,
             ] );
         } catch (\Exception $e) {
             return new WP_Error( 'exception', $e->getMessage(), [ 'status' => 500 ] );

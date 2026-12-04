@@ -4,7 +4,7 @@ Tags: migration, transfer, backup, clone, database
 Requires at least: 5.0
 Tested up to: 7.0
 Requires PHP: 5.6
-Stable tag: 1.9.4
+Stable tag: 1.9.5
 License: MIT
 License URI: https://opensource.org/licenses/MIT
 
@@ -53,6 +53,10 @@ Yes. The search-replace engine correctly unserializes PHP data, performs replace
 Two methods: (1) `X-Insta-Key` header with the plugin API key, or (2) WordPress Application Passwords via HTTP Basic Auth (requires admin privileges).
 
 == Changelog ==
+
+= 1.9.5 =
+* New: API end point to self update plugin from wordpress.org
+* Fix: cache clear now reports a cache folder it refused to touch
 
 = 1.9.4 =
 * Improved: migration file management
