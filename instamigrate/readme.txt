@@ -1,18 +1,28 @@
-=== InstaMigrate ===
+=== InstaMigrate – Migrate Your Site to a New Host ===
 Contributors: instawp
-Tags: migration, transfer, backup, clone, database
+Tags: migration, migrate, move-wordpress, transfer, clone
 Requires at least: 5.0
-Tested up to: 7.0
+Tested up to: 7.2
 Requires PHP: 5.6
-Stable tag: 1.9.5
+Stable tag: 1.9.6
 License: MIT
 License URI: https://opensource.org/licenses/MIT
 
-Secure REST API endpoints for WordPress site migration — database export/import, file transfer, and search-replace.
+Move a WordPress site to a new host without SSH. Free when you move to InstaWP, a managed WordPress hosting provider.
 
 == Description ==
 
-InstaMigrate provides authenticated REST API endpoints that enable full WordPress site migrations between servers. It handles database export/import with binary-safe hex encoding, file archiving and transfer, and serialization-aware search-replace for domain changes.
+InstaMigrate moves a whole WordPress site to a new host: the database, files, themes, plugins, media library, users and settings. It is the connector for InstaWP's migration service. You start a migration at https://migrate.instawp.io/start with your email address, the site you are moving from and the site you are moving to. You do not have to install anything first. When you click Connect, WordPress asks you to approve an application password for the site, and the service installs this plugin itself. An AI agent run by InstaWP then picks the transfer method, copies the site, rewrites URLs if the domain changes, fixes common problems where it can, and checks the result before it reports the migration as done.
+
+**What it costs.** The plugin is free. Moving a site to [InstaWP](https://instawp.com/hosting/?utm_source=wordpress-org&utm_medium=directory&utm_campaign=owned-profiles-descriptor&utm_content=instamigrate-costs), a managed WordPress hosting provider, is free, with no limit. Moving a site between any two other hosts, or away from InstaWP, costs $2 per migration. Current prices are on https://instawp.com/pricing/.
+
+**Hosting the site on InstaWP.** InstaWP runs the server, CDN, firewall and backups for each site, with SSH and WP-CLI on every plan. Each site has its own plan, priced by the day with no annual contract. [See InstaWP managed WordPress hosting](https://instawp.com/hosting/?utm_source=wordpress-org&utm_medium=directory&utm_campaign=owned-profiles-descriptor&utm_content=instamigrate-hosting)
+
+**How it connects.** The service reaches your sites over SSH when it is available, over a WordPress application password, or through this plugin, so you do not need shell access. Sites behind Cloudflare or a firewall can use Bridge Mode, where the plugin connects out to the service instead of waiting for requests to come in.
+
+**Before you start.** The destination site is replaced with a full copy of the source. Use a new or empty WordPress install as the destination. You decide when to point your domain at the new host.
+
+**For developers.** The plugin exposes authenticated REST endpoints (API key header or WordPress application passwords) for database export and import, file archiving and transfer, and serialization-aware search-replace.
 
 **Features:**
 
@@ -24,25 +34,60 @@ InstaMigrate provides authenticated REST API endpoints that enable full WordPres
 * WP-CLI detection (informational, reported in status endpoint)
 * Admin UI showing API key and endpoint documentation
 
-**Important:** This plugin grants full database and filesystem access via its REST API. Deactivate and delete it immediately after your migration is complete.
+**Important:** This plugin grants full database and filesystem access through its REST API. Deactivate and delete it as soon as your migration is complete.
+
+== External services ==
+
+This plugin works with InstaWP's migration service at migrate.instawp.io. The service calls the plugin's REST endpoints to copy your site. The plugin also connects to outside services itself, in these cases:
+
+* **Checking for a pending migration (migrate.instawp.io).** Every five minutes while the plugin is active, and when an administrator opens Settings > InstaMigrate, the plugin asks the service whether a Bridge Mode migration has been assigned to this site. It sends the site's address, the plugin's API key and the plugin version. These checks stop while a Bridge Mode migration is running and stop for good when the plugin is deactivated.
+* **Bridge Mode (migrate.instawp.io).** While a Bridge Mode migration runs, the plugin asks the service for its next step and sends back the result. It sends the migration ID, the bridge secret, the migration's progress, and the result of each step, which can include your site's files and database contents as they are copied.
+* **File transfers.** During a migration the service can tell the plugin to download a file from, or upload a file to, an address it supplies: your other site or InstaWP's migration storage.
+* **Updates from wordpress.org.** When the migration service asks the plugin to update itself, or to install a specific WordPress version, the plugin reads the version information from api.wordpress.org and downloads the package from downloads.wordpress.org. Only the plugin slug or the WordPress version number is sent. See the [WordPress.org Privacy Policy](https://wordpress.org/about/privacy/).
+
+InstaWP [Terms of Service](https://instawp.com/legal/terms/) and [Privacy Policy](https://instawp.com/legal/privacy-policy/).
 
 == Installation ==
 
-1. Upload the `insta-migrate` folder to `/wp-content/plugins/`
-2. Activate the plugin through the 'Plugins' menu in WordPress
-3. Go to Tools > InstaMigrate to find your API key
-4. Use the API key in the `X-Insta-Key` header for all REST API requests
-5. **Remove the plugin after migration is complete**
+1. To move a site, start at https://migrate.instawp.io/start. The service installs this plugin for you.
+2. To install it by hand, upload the `instamigrate` folder to `/wp-content/plugins/` and activate it from the Plugins menu.
+3. Go to Settings > InstaMigrate to find your API key.
+4. Developers: send the API key in the `X-Insta-Key` header with each REST API request.
+5. **Remove the plugin after the migration is complete.**
 
 == Frequently Asked Questions ==
 
+= Is InstaMigrate free? =
+
+The plugin is free. Moving a site to InstaWP hosting is free, with no limit. Moving a site between any two other hosts, or away from InstaWP, costs $2 per migration. See https://instawp.com/pricing/ for current prices.
+
+= Is InstaWP a hosting provider? =
+
+Yes. InstaWP is a managed WordPress hosting provider. It runs the server, CDN, firewall and backups for each site, and you keep SSH and WP-CLI on every plan. [See hosting plans](https://instawp.com/hosting/?utm_source=wordpress-org&utm_medium=directory&utm_campaign=owned-profiles-descriptor&utm_content=instamigrate-faq).
+
+= Do I need SSH or FTP access? =
+
+No. The migration service connects over a WordPress application password or through this plugin, and uses SSH only when a site has it. That is why it works on hosts that do not give you a shell. If your site is behind Cloudflare or a firewall that blocks incoming requests, Bridge Mode lets the plugin connect out to the service instead.
+
+= Can it move a large site? =
+
+Yes. Files are uploaded in chunks on hosts with small upload limits, and large media libraries can go straight from the old server to the new one. Before copying files, the service checks that the destination has enough free disk space, so a migration stops early with a clear message instead of failing halfway.
+
+= Will my domain change? =
+
+Only if you choose a different domain. If you keep the same domain and only change hosts, no URLs need rewriting. If the new site uses a new domain, the service rewrites every URL in the database, including serialized data and page builder content. You decide when to point your domain at the new host.
+
+= What happens to the destination site? =
+
+It is replaced. The destination becomes a full copy of the source, and anything already on it is overwritten. This cannot be undone, so use a new or empty WordPress install as the destination.
+
+= Should I remove the plugin after the migration? =
+
+Yes. The plugin gives full database and filesystem access through its REST API while it is active. Deactivate and delete it from both sites once the migration has finished.
+
 = Where do I find my API key? =
 
-Go to Tools > InstaMigrate in your WordPress admin. The API key is displayed there and can be regenerated if needed.
-
-= Is this plugin safe to leave active? =
-
-No. This plugin exposes powerful migration endpoints. Always deactivate and delete it after your migration is complete.
+Go to Settings > InstaMigrate in your WordPress admin. The API key is displayed there and can be regenerated if needed.
 
 = Does it handle serialized data during search-replace? =
 
@@ -53,6 +98,10 @@ Yes. The search-replace engine correctly unserializes PHP data, performs replace
 Two methods: (1) `X-Insta-Key` header with the plugin API key, or (2) WordPress Application Passwords via HTTP Basic Auth (requires admin privileges).
 
 == Changelog ==
+
+= 1.9.6 =
+* Tested: WordPress 7.2.
+* Improved: plugin description and documentation.
 
 = 1.9.5 =
 * New: API end point to self update plugin from wordpress.org

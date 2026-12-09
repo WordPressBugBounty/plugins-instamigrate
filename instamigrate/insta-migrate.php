@@ -3,7 +3,7 @@
  * Plugin Name: InstaMigrate
  * Plugin URI: https://wordpress.org/plugins/instamigrate/
  * Description: Migration helper for WordPress site transfers. Provides secure REST API endpoints for database import, file transfer, and search-replace. REMOVE THIS PLUGIN AFTER MIGRATION.
- * Version: 1.9.5
+ * Version: 1.9.6
  * Author: InstaWP
  * Author URI: https://instawp.com/
  * License: MIT
@@ -17,7 +17,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('INSTA_MIGRATE_VERSION', '1.9.5');
+define('INSTA_MIGRATE_VERSION', '1.9.6');
 define('INSTA_MIGRATE_OPTION_KEY', 'insta_migrate_api_key');
 // The temp ROOT. Since 1.9.4 nothing is written here directly: every temp file lives in a
 // per-site random folder below it, instamigrate-tmp-<token>/ (see tmp_dir()). This constant names
