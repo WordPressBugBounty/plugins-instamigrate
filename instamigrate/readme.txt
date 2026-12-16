@@ -1,10 +1,10 @@
-=== InstaMigrate – Migrate Your Site to a New Host ===
+=== InstaMigrate ===
 Contributors: instawp
 Tags: migration, migrate, move-wordpress, transfer, clone
 Requires at least: 5.0
 Tested up to: 7.2
 Requires PHP: 5.6
-Stable tag: 1.9.6
+Stable tag: 1.9.8
 License: MIT
 License URI: https://opensource.org/licenses/MIT
 
@@ -18,7 +18,7 @@ InstaMigrate moves a whole WordPress site to a new host: the database, files, th
 
 **Hosting the site on InstaWP.** InstaWP runs the server, CDN, firewall and backups for each site, with SSH and WP-CLI on every plan. Each site has its own plan, priced by the day with no annual contract. [See InstaWP managed WordPress hosting](https://instawp.com/hosting/?utm_source=wordpress-org&utm_medium=directory&utm_campaign=owned-profiles-descriptor&utm_content=instamigrate-hosting)
 
-**How it connects.** The service reaches your sites over SSH when it is available, over a WordPress application password, or through this plugin, so you do not need shell access. Sites behind Cloudflare or a firewall can use Bridge Mode, where the plugin connects out to the service instead of waiting for requests to come in.
+**How it connects.** The service reaches your sites over SSH when it is available, over a WordPress application password, or through this plugin, so you do not need shell access. Sites behind Cloudflare or a firewall can use Bridge Mode, where the plugin connects out to the service instead of waiting for requests to come in. Bridge Mode is off until an administrator allows it in Settings > InstaMigrate.
 
 **Before you start.** The destination site is replaced with a full copy of the source. Use a new or empty WordPress install as the destination. You decide when to point your domain at the new host.
 
@@ -40,10 +40,10 @@ InstaMigrate moves a whole WordPress site to a new host: the database, files, th
 
 This plugin works with InstaWP's migration service at migrate.instawp.io. The service calls the plugin's REST endpoints to copy your site. The plugin also connects to outside services itself, in these cases:
 
-* **Checking for a pending migration (migrate.instawp.io).** Every five minutes while the plugin is active, and when an administrator opens Settings > InstaMigrate, the plugin asks the service whether a Bridge Mode migration has been assigned to this site. It sends the site's address, the plugin's API key and the plugin version. These checks stop while a Bridge Mode migration is running and stop for good when the plugin is deactivated.
-* **Bridge Mode (migrate.instawp.io).** While a Bridge Mode migration runs, the plugin asks the service for its next step and sends back the result. It sends the migration ID, the bridge secret, the migration's progress, and the result of each step, which can include your site's files and database contents as they are copied.
+* **Checking for a pending migration (migrate.instawp.io).** Only after an administrator has allowed Bridge Mode in Settings > InstaMigrate. Bridge Mode is off by default, and while it is off the plugin does not contact the service. Once allowed, the plugin asks the service every five minutes, and when an administrator opens Settings > InstaMigrate, whether a Bridge Mode migration has been assigned to this site. It sends the site's address, the plugin version and a SHA-256 fingerprint of the plugin's API key; the key itself is not sent. Bridge Mode turns itself off when the migration ends, after 24 hours in which no migration step ran, when an administrator turns it off, or when the plugin is deactivated.
+* **Bridge Mode (migrate.instawp.io).** While a Bridge Mode migration runs, the plugin asks the service for its next step and sends back the result. It sends the migration ID, the bridge secret, the migration's progress, and the result of each step, which can include your site's files and database contents as they are copied. In Bridge Mode the plugin reads, writes and deletes files only inside this WordPress site, and downloads only into its own temporary folder.
 * **File transfers.** During a migration the service can tell the plugin to download a file from, or upload a file to, an address it supplies: your other site or InstaWP's migration storage.
-* **Updates from wordpress.org.** When the migration service asks the plugin to update itself, or to install a specific WordPress version, the plugin reads the version information from api.wordpress.org and downloads the package from downloads.wordpress.org. Only the plugin slug or the WordPress version number is sent. See the [WordPress.org Privacy Policy](https://wordpress.org/about/privacy/).
+* **Updates from wordpress.org.** When the migration service asks the plugin to update itself, the plugin runs WordPress's own plugin update check against api.wordpress.org (it sends what WordPress sends for its regular update checks, including the installed plugins and their versions) and downloads the new version from downloads.wordpress.org only. When the service asks for a specific WordPress version, the plugin reads the version information from api.wordpress.org and sends only the version number. See the [WordPress.org Privacy Policy](https://wordpress.org/about/privacy/).
 
 InstaWP [Terms of Service](https://instawp.com/legal/terms/) and [Privacy Policy](https://instawp.com/legal/privacy-policy/).
 
@@ -67,7 +67,7 @@ Yes. InstaWP is a managed WordPress hosting provider. It runs the server, CDN, f
 
 = Do I need SSH or FTP access? =
 
-No. The migration service connects over a WordPress application password or through this plugin, and uses SSH only when a site has it. That is why it works on hosts that do not give you a shell. If your site is behind Cloudflare or a firewall that blocks incoming requests, Bridge Mode lets the plugin connect out to the service instead.
+No. The migration service connects over a WordPress application password or through this plugin, and uses SSH only when a site has it. That is why it works on hosts that do not give you a shell. If your site is behind Cloudflare or a firewall that blocks incoming requests, Bridge Mode lets the plugin connect out to the service instead. You switch Bridge Mode on yourself in Settings > InstaMigrate.
 
 = Can it move a large site? =
 
@@ -98,6 +98,22 @@ Yes. The search-replace engine correctly unserializes PHP data, performs replace
 Two methods: (1) `X-Insta-Key` header with the plugin API key, or (2) WordPress Application Passwords via HTTP Basic Auth (requires admin privileges).
 
 == Changelog ==
+
+= 1.9.8 =
+* Changed: `wp-config.php` is never downloaded and is left out of every archive.
+* Removed: the endpoint that installed a plugin from a URL. The plugin no longer installs other plugins.
+* Changed: deleting plugins is limited to installed plugins, never this plugin, and never a network-activated plugin.
+* Changed: self-update uses WordPress's own plugin updater and its backup (WordPress 6.3 or newer), with packages from downloads.wordpress.org only.
+* Changed: Bridge Mode keeps its settings files in the plugin's protected temporary folder.
+* Improved: the temporary folder also gets an `.htaccess` rule that denies web access, and a database export stops and removes its file when a write fails.
+* Fixed: stricter path checks for uploads, extraction, folders, joining file parts and file search-replace. Extraction no longer writes through symbolic links that lead outside the site, and deleting a folder no longer follows symbolic links.
+* Changed: the health check after an activation uses the site's recorded address instead of the request's Host header.
+
+= 1.9.7 =
+* New: a Bridge Mode setting in Settings > InstaMigrate. Bridge Mode is used only after an administrator turns it on, and it turns itself off when the migration ends or after 24 hours without activity.
+* Improved: file and temporary-file handling in Bridge Mode.
+* Improved: the check for a pending migration.
+* Fixed: clearing the PHP opcode cache no longer reports a failure when a reset is already pending or the cache is switched off.
 
 = 1.9.6 =
 * Tested: WordPress 7.2.

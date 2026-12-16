@@ -3,7 +3,7 @@
  * Plugin Name: InstaMigrate
  * Plugin URI: https://wordpress.org/plugins/instamigrate/
  * Description: Migration helper for WordPress site transfers. Provides secure REST API endpoints for database import, file transfer, and search-replace. REMOVE THIS PLUGIN AFTER MIGRATION.
- * Version: 1.9.6
+ * Version: 1.9.8
  * Author: InstaWP
  * Author URI: https://instawp.com/
  * License: MIT
@@ -17,25 +17,33 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('INSTA_MIGRATE_VERSION', '1.9.6');
+define('INSTA_MIGRATE_VERSION', '1.9.8');
+define('INSTA_MIGRATE_PLUGIN_FILE', __FILE__);
 define('INSTA_MIGRATE_OPTION_KEY', 'insta_migrate_api_key');
 // The temp ROOT. Since 1.9.4 nothing is written here directly: every temp file lives in a
 // per-site random folder below it, instamigrate-tmp-<token>/ (see tmp_dir()). This constant names
 // the parent, which holds only that folder and the two guard files.
 define('INSTA_MIGRATE_TEMP_DIR', wp_upload_dir()['basedir'] . '/instamigrate');
 define('INSTA_MIGRATE_TMP_TOKEN_OPTION', 'insta_migrate_tmp_token');
+// 1.9.8: the site's own address, recorded while home_url() still names this site (see
+// record_site_url()). The loopback health check uses it instead of the request's Host header.
+define('INSTA_MIGRATE_SITE_URL_OPTION', 'insta_migrate_site_url');
 define('INSTA_MIGRATE_VERSION_OPTION', 'insta_migrate_version');
 define('INSTA_MIGRATE_SWEEP_OPTION', 'insta_migrate_last_tmp_sweep');
 define('INSTA_MIGRATE_SWEEP_CRON_HOOK', 'insta_migrate_tmp_sweep');
 define('INSTA_MIGRATE_TMP_TTL', 86400); // temp files older than this are swept (24 h)
 
 // Bridge mode: file-based config so it survives DB replacement during migration.
-// Path is under WP_CONTENT_DIR because uploads/ may be archived and restored.
-define('INSTA_MIGRATE_BRIDGE_CONFIG_FILE', WP_CONTENT_DIR . '/.instamigrate-bridge.json');
-define('INSTA_MIGRATE_BRIDGE_STATE_FILE', WP_CONTENT_DIR . '/.instamigrate-bridge-state.json');
+// 1.9.8: the config, state and approval files live in the plugin's random temp folder
+// (uploads/instamigrate/instamigrate-tmp-<token>/, see bridge_file()). Archives of uploads/ never
+// include that folder, and /cleanup removes it, which also ends a running bridge.
 define('INSTA_MIGRATE_BRIDGE_CRON_HOOK', 'insta_migrate_bridge_safety_tick');
 define('INSTA_MIGRATE_DISCOVER_CRON_HOOK', 'insta_migrate_bridge_discover');
 define('INSTA_MIGRATE_DISCOVER_URL', 'https://migrate.instawp.io/api/bridge/discover');
+// 1.9.7: Bridge Mode is off until an administrator allows it on the settings page. The approval is a
+// file beside the bridge config (not an option) so a database import in the middle of a bridge
+// migration cannot remove it (the temp folder token is kept across an import). It lapses after INSTA_MIGRATE_BRIDGE_CONSENT_TTL without bridge activity.
+define('INSTA_MIGRATE_BRIDGE_CONSENT_TTL', 86400);
 
 class InstaMigrate {
 
@@ -143,11 +151,13 @@ class InstaMigrate {
     // died with a 500 on those hosts. Always call them through these guards (1.9.1).
     private static function set_time_limit_safe($seconds) {
         if (function_exists('set_time_limit')) {
+            // phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged -- Raises the time or memory limit for long migration requests (large exports and archives); guarded for hosts that disable it.
             @set_time_limit($seconds);
         }
     }
 
     private static function ini_set_safe($key, $value) {
+        // phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged -- Raises the time or memory limit for long migration requests (large exports and archives); guarded for hosts that disable it.
         return function_exists('ini_set') ? @ini_set($key, $value) : false;
     }
 
@@ -183,8 +193,8 @@ class InstaMigrate {
             add_action('admin_menu', [$this, 'add_admin_page']);
             add_action('admin_notices', [$this, 'admin_notice']);
         }
-        register_activation_hook(__FILE__, [$this, 'activate']);
-        register_deactivation_hook(__FILE__, [$this, 'deactivate']);
+        register_activation_hook(INSTA_MIGRATE_PLUGIN_FILE, [$this, 'activate']);
+        register_deactivation_hook(INSTA_MIGRATE_PLUGIN_FILE, [$this, 'deactivate']);
         // Auto-create API key if missing (needed for mu-plugins which skip activation hook)
         add_action('init', [$this, 'ensure_api_key']);
         // 1.9.4: wp.org updates never run activate(), so the temp-folder migration runs from a
@@ -198,6 +208,12 @@ class InstaMigrate {
         add_action('admin_post_instamigrate_bridge_start', [$this, 'bridge_handle_start']);
         add_action('admin_post_instamigrate_bridge_stop', [$this, 'bridge_handle_stop']);
         add_action('admin_post_instamigrate_bridge_discover', [$this, 'bridge_handle_discover_now']);
+        add_action('admin_post_instamigrate_bridge_allow', [$this, 'bridge_handle_allow']);
+        add_action('admin_post_instamigrate_bridge_disallow', [$this, 'bridge_handle_disallow']);
+        // 1.9.7: keeps the scheduled tracker check in step with the administrator's approval. An update
+        // from an earlier version lands here with no approval on file, which removes the check that
+        // version scheduled at activation and stops a bridge that was started without approval.
+        add_action('init', [$this, 'bridge_sync_schedule']);
         add_action(INSTA_MIGRATE_BRIDGE_CRON_HOOK, [$this, 'bridge_safety_tick']);
         add_action(INSTA_MIGRATE_DISCOVER_CRON_HOOK, [$this, 'bridge_discover_cron']);
         add_filter('cron_schedules', [$this, 'bridge_cron_schedules']);
@@ -229,7 +245,7 @@ class InstaMigrate {
         if (!function_exists('is_plugin_active_for_network')) {
             require_once ABSPATH . 'wp-admin/includes/plugin.php';
         }
-        return is_plugin_active_for_network(plugin_basename(__FILE__));
+        return is_plugin_active_for_network(plugin_basename(INSTA_MIGRATE_PLUGIN_FILE));
     }
 
     /**
@@ -292,6 +308,14 @@ class InstaMigrate {
         return rtrim(ABSPATH, '/\\') . DIRECTORY_SEPARATOR . 'wp-content';
     }
 
+    /** The plugins folder (WP_PLUGIN_DIR can be relocated). 1.9.8. */
+    private function plugins_dir() {
+        if (defined('WP_PLUGIN_DIR') && WP_PLUGIN_DIR) {
+            return WP_PLUGIN_DIR;
+        }
+        return $this->content_dir() . DIRECTORY_SEPARATOR . 'plugins';
+    }
+
     private function init_filesystem() {
         global $wp_filesystem;
         if (!$wp_filesystem) {
@@ -328,6 +352,33 @@ class InstaMigrate {
             'index.php'  => "<?php\n// Silence is golden.\n",
             'index.html' => "<!DOCTYPE html><html><head><title></title></head><body></body></html>\n",
         ];
+    }
+
+    /**
+     * 1.9.8: the temp root also gets an .htaccess that denies direct web access on Apache and
+     * LiteSpeed (both 2.2 and 2.4 syntax). Other servers ignore it; the random folder name and the
+     * index files are the protection there. Files are read through the authenticated
+     * /files/download route, which this rule does not affect.
+     */
+    private static function root_htaccess() {
+        return "# InstaMigrate: no direct web access to temporary migration files.\n"
+            . "<IfModule mod_authz_core.c>\n"
+            . "Require all denied\n"
+            . "</IfModule>\n"
+            . "<IfModule !mod_authz_core.c>\n"
+            . "Order deny,allow\n"
+            . "Deny from all\n"
+            . "</IfModule>\n";
+    }
+
+    /** (Re)write the temp root's .htaccess when it is missing or different. Best effort. */
+    private function write_root_htaccess() {
+        $file    = INSTA_MIGRATE_TEMP_DIR . '/.htaccess';
+        $content = self::root_htaccess();
+        if (!is_dir(INSTA_MIGRATE_TEMP_DIR) || (is_file($file) && @file_get_contents($file) === $content)) {
+            return;
+        }
+        @file_put_contents($file, $content);
     }
 
     /** 32 lowercase hex characters from a CSPRNG, or false when none is available (callers fail closed). */
@@ -369,6 +420,44 @@ class InstaMigrate {
 
     private function delete_tmp_token() {
         return is_multisite() ? delete_site_option(INSTA_MIGRATE_TMP_TOKEN_OPTION) : delete_option(INSTA_MIGRATE_TMP_TOKEN_OPTION);
+    }
+
+    // The recorded site address is stored like the token (a network option on multisite).
+    private function get_site_url_raw() {
+        $v = is_multisite() ? get_site_option(INSTA_MIGRATE_SITE_URL_OPTION) : get_option(INSTA_MIGRATE_SITE_URL_OPTION);
+        return (is_string($v) && preg_match('#^https?://[^/\s]+#i', $v)) ? $v : '';
+    }
+
+    private function set_site_url_raw($url) {
+        if (is_multisite()) {
+            return update_site_option(INSTA_MIGRATE_SITE_URL_OPTION, $url);
+        }
+        return update_option(INSTA_MIGRATE_SITE_URL_OPTION, $url, false);
+    }
+
+    private function delete_site_url_raw() {
+        return is_multisite() ? delete_site_option(INSTA_MIGRATE_SITE_URL_OPTION) : delete_option(INSTA_MIGRATE_SITE_URL_OPTION);
+    }
+
+    /**
+     * Record this site's address (scheme, host, port, path of home_url()) when nothing is recorded
+     * yet (1.9.8). Called on activation, on the first request after an update, and before every
+     * database import, i.e. while home_url() is still this site's own: after an import it names the
+     * SOURCE site until search-replace runs. An existing value is never overwritten, and the import
+     * keeps it (own_secrets_snapshot()), so a dump cannot replace it with the source's address.
+     */
+    private function record_site_url() {
+        if ($this->get_site_url_raw() !== '') {
+            return;
+        }
+        $p = wp_parse_url(home_url());
+        if (!is_array($p) || empty($p['host']) || empty($p['scheme']) || !in_array(strtolower($p['scheme']), ['http', 'https'], true)) {
+            return;
+        }
+        $url = strtolower($p['scheme']) . '://' . strtolower($p['host'])
+            . (isset($p['port']) ? ':' . (int) $p['port'] : '')
+            . (isset($p['path']) ? rtrim($p['path'], '/') : '');
+        $this->set_site_url_raw($url);
     }
 
     /** The folder token, created when missing (F1). False only when no CSPRNG is available. */
@@ -425,6 +514,18 @@ class InstaMigrate {
             return false;
         }
         return rtrim($real, '/\\') . ($rest ? '/' . implode('/', $rest) : '');
+    }
+
+    /**
+     * True when $path is $root itself or inside it (1.9.8). A plain prefix test would also accept a
+     * sibling whose name starts the same way, e.g. /site/uploads-old for /site/uploads.
+     */
+    private static function path_within($path, $root) {
+        if (!is_string($path) || !is_string($root) || $path === '' || $root === '') {
+            return false;
+        }
+        $root = rtrim($root, '/\\');
+        return $path === $root || strpos($path, $root . '/') === 0;
     }
 
     /** Path of $path below the temp root ('' for the root itself), or false when it is not inside it. */
@@ -485,6 +586,7 @@ class InstaMigrate {
         if (is_wp_error($r)) {
             return $r;
         }
+        $this->write_root_htaccess();
         foreach (explode('/', $rel) as $part) {
             if ($part === '') {
                 continue;
@@ -566,7 +668,7 @@ class InstaMigrate {
         }
         $ok = true;
         foreach ($items as $item) {
-            if ($item === '.' || $item === '..' || isset($guards[$item])) {
+            if ($item === '.' || $item === '..' || isset($guards[$item]) || $item === '.htaccess') {
                 continue;
             }
             if ($keep_token_folders && preg_match('/^instamigrate-tmp-[a-f0-9]{32}$/', $item) && is_dir($root . '/' . $item)) {
@@ -576,7 +678,7 @@ class InstaMigrate {
             if (is_dir($path) && !is_link($path)) {
                 $this->rmdir_recursive($path);
             } else {
-                @unlink($path);
+                wp_delete_file($path);
             }
             if (file_exists($path) || is_link($path)) {
                 $ok = false;
@@ -597,14 +699,15 @@ class InstaMigrate {
         }
         if (is_dir(INSTA_MIGRATE_TEMP_DIR)) {
             $this->write_guards(INSTA_MIGRATE_TEMP_DIR);
+            $this->write_root_htaccess();
         }
         return $ok;
     }
 
     /**
      * F8: on the first request after an update to this version, delete what earlier versions left
-     * directly in the temp root (dumps, archives, import-*.sql, the old .htaccess) and set the root's
-     * guards up. Token folders are kept (see clear_tmp_root()): a DB import replaces the stored
+     * directly in the temp root (dumps, archives, import-*.sql) and set the root's guards up, including
+     * the .htaccess deny rule (1.9.8; an older .htaccess is rewritten). Token folders are kept (see clear_tmp_root()): a DB import replaces the stored
      * version, so this can run again in the middle of a migration. It never creates the token folder.
      */
     public function maybe_upgrade() {
@@ -621,8 +724,11 @@ class InstaMigrate {
         }
         if (is_dir(INSTA_MIGRATE_TEMP_DIR)) {
             $this->write_guards(INSTA_MIGRATE_TEMP_DIR);
+            $this->write_root_htaccess();
         }
         $this->tmp_token(); // F1: the token exists from activate/upgrade on
+        $this->record_site_url(); // 1.9.8: the loopback health check's address
+        $this->delete_legacy_bridge_files(); // 1.9.8: the bridge files moved into the temp folder
         // Only record the upgrade as done once the old files are really gone: an earlier version's dump
         // that could not be deleted still holds the API key, so the next request tries again.
         if ($cleared) {
@@ -679,7 +785,7 @@ class InstaMigrate {
             if ($item === '.' || $item === '..') {
                 continue;
             }
-            if (isset($guards[$item])) {
+            if (isset($guards[$item]) || ($is_root && $item === '.htaccess')) {
                 continue;
             }
             $path = $dir . '/' . $item;
@@ -694,7 +800,7 @@ class InstaMigrate {
             }
             $age = max((int) @filemtime($path), (int) @filectime($path));
             if ($age > 0 && $age < $cutoff) {
-                @unlink($path);
+                wp_delete_file($path);
             }
             if (file_exists($path) || is_link($path)) {
                 $empty = false;
@@ -706,9 +812,12 @@ class InstaMigrate {
     /**
      * F10: where /files/download may read from. Returns the real path when allowed; null when the path
      * would be allowed but does not exist (404); false when it is outside the allowed places (403).
-     * Allowed: the WordPress install (ABSPATH), wp-content, the uploads folder, and wp-config.php one
-     * level above the install. A relative path is resolved against ABSPATH, which is where it resolved
-     * before (the request's working directory) and what scripts/verify-uploads.sh sends.
+     * Allowed: the WordPress install (ABSPATH), wp-content and the uploads folder. A relative path is
+     * resolved against ABSPATH, which is where it resolved before (the request's working directory)
+     * and what scripts/verify-uploads.sh sends.
+     *
+     * 1.9.8: wp-config.php is never served, wherever it sits (it holds the database password and the
+     * keys and salts). The copy one level above the install is no longer allowed either.
      */
     private function download_path_check($path) {
         if (!is_string($path) || $path === '' || strpos($path, "\0") !== false) {
@@ -737,14 +846,18 @@ class InstaMigrate {
                 break;
             }
         }
-        if (!$allowed) {
-            $config = realpath(dirname(rtrim(ABSPATH, '/\\')) . '/wp-config.php');
-            $allowed = ($config !== false && $resolved === $config);
-        }
-        if (!$allowed) {
+        if (!$allowed || self::is_wp_config($resolved)) {
             return false;
         }
         return file_exists($resolved) ? $resolved : null;
+    }
+
+    /**
+     * True for a path whose file name is wp-config.php (any case, for case-insensitive file systems).
+     * 1.9.8: such a file is never downloaded and never put in an archive.
+     */
+    private static function is_wp_config($path) {
+        return strtolower(basename(str_replace('\\', '/', (string) $path))) === 'wp-config.php';
     }
 
     /**
@@ -755,9 +868,11 @@ class InstaMigrate {
         $this->flush_own_option_caches();
         $key   = $this->get_api_key();
         $token = $this->get_tmp_token_raw();
+        $site  = $this->get_site_url_raw();
         return [
             INSTA_MIGRATE_OPTION_KEY       => (is_string($key) && $key !== '') ? $key : null,
             INSTA_MIGRATE_TMP_TOKEN_OPTION => (is_string($token) && $token !== '') ? $token : null,
+            INSTA_MIGRATE_SITE_URL_OPTION  => ($site !== '') ? $site : null,
         ];
     }
 
@@ -769,11 +884,13 @@ class InstaMigrate {
         wp_cache_delete('notoptions', 'options');
         wp_cache_delete(INSTA_MIGRATE_OPTION_KEY, 'options');
         wp_cache_delete(INSTA_MIGRATE_TMP_TOKEN_OPTION, 'options');
+        wp_cache_delete(INSTA_MIGRATE_SITE_URL_OPTION, 'options');
         if (is_multisite()) {
             $nid = function_exists('get_current_network_id') ? get_current_network_id() : 1;
             wp_cache_delete($nid . ':notoptions', 'site-options');
             wp_cache_delete($nid . ':' . INSTA_MIGRATE_OPTION_KEY, 'site-options');
             wp_cache_delete($nid . ':' . INSTA_MIGRATE_TMP_TOKEN_OPTION, 'site-options');
+            wp_cache_delete($nid . ':' . INSTA_MIGRATE_SITE_URL_OPTION, 'site-options');
         }
     }
 
@@ -786,12 +903,16 @@ class InstaMigrate {
      * A key the site did not have is left as the dump set it; a token it did not have is removed.
      */
     private function own_secrets_restore($snapshot) {
+        // phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Migration work reads and writes the site's live tables directly; WordPress has no API for this, and cached results would be stale.
+        // phpcs:disable WordPress.DB.PreparedSQLPlaceholders.UnquotedComplexPlaceholder -- Table and column names go inside backticks as %1$s: the %i placeholder needs WordPress 6.2 and this plugin supports 5.0. The names are the site's own, validated before use.
         global $wpdb;
         $this->flush_own_option_caches();
         foreach ($snapshot as $name => $value) {
             if ($value === null) {
                 if ($name === INSTA_MIGRATE_TMP_TOKEN_OPTION) {
                     $this->delete_tmp_token();
+                } elseif ($name === INSTA_MIGRATE_SITE_URL_OPTION) {
+                    $this->delete_site_url_raw();
                 }
                 continue;
             }
@@ -800,10 +921,10 @@ class InstaMigrate {
                 update_site_option($name, $value);
                 $table = isset($wpdb->sitemeta) ? $wpdb->sitemeta : $wpdb->base_prefix . 'sitemeta';
                 $nid   = function_exists('get_current_network_id') ? get_current_network_id() : 1;
-                $read  = $wpdb->get_col($wpdb->prepare("SELECT meta_value FROM `$table` WHERE meta_key = %s AND site_id = %d", $name, $nid));
+                $read  = $wpdb->get_col($wpdb->prepare('SELECT meta_value FROM `%1$s`', $table) . $wpdb->prepare(' WHERE meta_key = %s AND site_id = %d', $name, $nid));
                 if (count($read) !== 1 || $read[0] !== $value) {
-                    $wpdb->query($wpdb->prepare("DELETE FROM `$table` WHERE meta_key = %s AND site_id = %d", $name, $nid));
-                    $wpdb->query($wpdb->prepare("INSERT INTO `$table` (site_id, meta_key, meta_value) VALUES (%d, %s, %s)", $nid, $name, $value));
+                    $wpdb->query($wpdb->prepare('DELETE FROM `%1$s`', $table) . $wpdb->prepare(' WHERE meta_key = %s AND site_id = %d', $name, $nid));
+                    $wpdb->query($wpdb->prepare('INSERT INTO `%1$s`', $table) . $wpdb->prepare(' (site_id, meta_key, meta_value) VALUES (%d, %s, %s)', $nid, $name, $value));
                 }
             } else {
                 update_option($name, $value, $autoload);
@@ -820,6 +941,7 @@ class InstaMigrate {
         if (function_exists('wp_using_ext_object_cache') && wp_using_ext_object_cache() && function_exists('wp_cache_flush')) {
             wp_cache_flush();
         }
+        // phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQLPlaceholders.UnquotedComplexPlaceholder
     }
 
     /** Shutdown-time entry to own_secrets_restore() for an import that died part-way (F7). */
@@ -834,12 +956,39 @@ class InstaMigrate {
     }
 
     /**
-     * F6: a WHERE condition that leaves this plugin's own secrets out of a table's export, or ''. Rows
-     * are left out by the query, not by filtering dump text: names and values are hex-encoded there.
+     * `a`, `b`, … — one prepared identifier per name. Callers pass names read from DESCRIBE /
+     * SHOW COLUMNS / SHOW KEYS and limited to [A-Za-z0-9_].
+     */
+    private function sql_identifiers(array $names) {
+        global $wpdb;
+        $out = [];
+        foreach ($names as $name) {
+            // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.UnquotedComplexPlaceholder -- Table and column names go inside backticks as %1$s: the %i placeholder needs WordPress 6.2 and this plugin supports 5.0. The names are the site's own, validated before use.
+            $out[] = $wpdb->prepare('`%1$s`', $name);
+        }
+        return implode(', ', $out);
+    }
+
+    /** ', `b`, `c`' for the names after the first, or ''. */
+    private function sql_more_identifiers(array $names) {
+        return $names ? ', ' . $this->sql_identifiers($names) : '';
+    }
+
+    /** ' FORCE INDEX (`name`)', or '' when there is no index to name (names come from SHOW INDEX). */
+    private function sql_force_index($index) {
+        global $wpdb;
+        // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.UnquotedComplexPlaceholder -- Table and column names go inside backticks as %1$s: the %i placeholder needs WordPress 6.2 and this plugin supports 5.0. The names are the site's own, validated before use.
+        return $index === '' ? '' : $wpdb->prepare(' FORCE INDEX (`%1$s`)', $index);
+    }
+
+    /**
+     * F6: the column ('option_name' or 'meta_key') whose value marks this plugin's own secrets in a
+     * table's export, or '' when the table holds none (export_own_rows_filter() builds the condition).
+     * Rows are left out by the query, not by filtering dump text: names and values are hex-encoded there.
      * Applies to any table with an option_name column (every options table, multisite subsites
      * included) and to the network sitemeta table.
      */
-    private function export_own_rows_condition($safe_table, $columns_info) {
+    private function export_own_rows_column($safe_table, $columns_info) {
         global $wpdb;
         $fields = [];
         foreach ((array) $columns_info as $col) {
@@ -847,7 +996,6 @@ class InstaMigrate {
                 $fields[$col['Field']] = true;
             }
         }
-        $names = "'" . INSTA_MIGRATE_OPTION_KEY . "', '" . INSTA_MIGRATE_TMP_TOKEN_OPTION . "'";
         $sitemeta = [$wpdb->base_prefix . 'sitemeta'];
         if (!empty($wpdb->sitemeta)) {
             $sitemeta[] = $wpdb->sitemeta;
@@ -857,12 +1005,32 @@ class InstaMigrate {
         // query error instead of shipping the key.
         $unknown = empty($fields);
         if (isset($fields['option_name']) || ($unknown && substr($safe_table, -7) === 'options')) {
-            return "(`option_name` IS NULL OR `option_name` NOT IN ($names))";
+            return 'option_name';
         }
         if ((isset($fields['meta_key']) || $unknown) && in_array($safe_table, $sitemeta, true)) {
-            return "(`meta_key` IS NULL OR `meta_key` NOT IN ($names))";
+            return 'meta_key';
         }
         return '';
+    }
+
+    /**
+     * The own-rows filter on $col (from export_own_rows_column()) as a prepared condition without
+     * WHERE, or '' when the table has none.
+     */
+    private function export_own_rows_filter($col) {
+        global $wpdb;
+        if ($col === '') {
+            return '';
+        }
+        // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.UnquotedComplexPlaceholder -- Table and column names go inside backticks as %1$s: the %i placeholder needs WordPress 6.2 and this plugin supports 5.0. The names are the site's own, validated before use.
+        return $wpdb->prepare('(`%1$s` IS NULL OR `%2$s`', $col, $col)
+            . $wpdb->prepare(' NOT IN (%s, %s, %s))', INSTA_MIGRATE_OPTION_KEY, INSTA_MIGRATE_TMP_TOKEN_OPTION, INSTA_MIGRATE_SITE_URL_OPTION);
+    }
+
+    /** ' WHERE <own-rows filter>', or ''. */
+    private function export_own_rows_where($col) {
+        $filter = $this->export_own_rows_filter($col);
+        return $filter === '' ? '' : ' WHERE ' . $filter;
     }
 
     /**
@@ -879,7 +1047,7 @@ class InstaMigrate {
             }
             $real = realpath($f);
             if ($real !== false && is_file($real) && strpos($real, $tmp_real . '/') === 0) {
-                @unlink($real);
+                wp_delete_file($real);
             }
         }
     }
@@ -890,18 +1058,15 @@ class InstaMigrate {
         if (!$this->get_api_key()) {
             $this->set_api_key(wp_generate_password(48, false));
         }
-        // 1.9.4: the temp root gets index.php + index.html (no server-specific deny file), the random
-        // folder token is created now, and the folder itself on first use (F1/F2). Leftovers from an
+        // 1.9.4: the temp root gets index.php + index.html (1.9.8: and an .htaccess deny rule), the
+        // random folder token is created now, and the folder itself on first use (F1/F2). Leftovers from an
         // earlier version are removed by the same routine an update runs (F8).
         $this->run_upgrade();
         if (!wp_next_scheduled(INSTA_MIGRATE_SWEEP_CRON_HOOK)) {
             wp_schedule_event(time() + 3600, 'hourly', INSTA_MIGRATE_SWEEP_CRON_HOOK);
         }
-        // Schedule auto-discover so the plugin polls the tracker for any pending
-        // bridge migration assigned to this site, without the owner doing anything.
-        if (!wp_next_scheduled(INSTA_MIGRATE_DISCOVER_CRON_HOOK)) {
-            wp_schedule_event(time() + 60, 'five_minutes', INSTA_MIGRATE_DISCOVER_CRON_HOOK);
-        }
+        // 1.9.7: activation no longer schedules the tracker check. It is scheduled only after an
+        // administrator allows Bridge Mode (bridge_grant_consent()).
     }
 
     public function deactivate() {
@@ -909,12 +1074,26 @@ class InstaMigrate {
         // folder token, so a reactivation starts from a new random name (F11).
         $this->rmdir_recursive(INSTA_MIGRATE_TEMP_DIR);
         $this->delete_tmp_token();
+        $this->delete_site_url_raw();
         $this->delete_api_key();
         wp_clear_scheduled_hook(INSTA_MIGRATE_SWEEP_CRON_HOOK);
         delete_option(INSTA_MIGRATE_SWEEP_OPTION);
         wp_clear_scheduled_hook(INSTA_MIGRATE_DISCOVER_CRON_HOOK);
         wp_clear_scheduled_hook(INSTA_MIGRATE_BRIDGE_CRON_HOOK);
         delete_option('insta_migrate_last_discover');
+        // 1.9.8: the Bridge Mode approval lived in the temp folder removed above. Files an earlier
+        // version kept in wp-content are removed too.
+        $this->delete_legacy_bridge_files();
+    }
+
+    /** Remove the bridge files versions before 1.9.8 kept in wp-content (one held the bridge secret). */
+    private function delete_legacy_bridge_files() {
+        foreach (['.instamigrate-bridge.json', '.instamigrate-bridge-state.json', '.instamigrate-bridge-consent.json'] as $name) {
+            $old = $this->content_dir() . '/' . $name;
+            if (file_exists($old) && !is_dir($old)) {
+                wp_delete_file($old);
+            }
+        }
     }
 
     // ─── Admin UI ────────────────────────────────────────────────
@@ -969,38 +1148,10 @@ class InstaMigrate {
                 <h2>API Configuration</h2>
                 <table class="form-table">
                     <tr>
-                        <th>REST API Base</th>
-                        <td><code><?php echo esc_html($rest_url); ?></code></td>
-                    </tr>
-                    <tr>
                         <th>API Key</th>
                         <td>
                             <code style="background:#f0f0f0;padding:5px 10px;font-size:14px;user-select:all;"><?php echo esc_html($api_key); ?></code>
                         </td>
-                    </tr>
-                    <tr>
-                        <th>Site URL</th>
-                        <td><code><?php echo esc_html($site_url); ?></code></td>
-                    </tr>
-                    <tr>
-                        <th>WP Content Dir</th>
-                        <td><code><?php echo esc_html(WP_CONTENT_DIR); ?></code></td>
-                    </tr>
-                    <tr>
-                        <th>ABSPATH</th>
-                        <td><code><?php echo esc_html(ABSPATH); ?></code></td>
-                    </tr>
-                    <tr>
-                        <th>PHP Max Upload</th>
-                        <td><code><?php echo esc_html(ini_get('upload_max_filesize')); ?></code> (post_max_size: <?php echo esc_html(ini_get('post_max_size')); ?>)</td>
-                    </tr>
-                    <tr>
-                        <th>PHP Memory Limit</th>
-                        <td><code><?php echo esc_html(ini_get('memory_limit')); ?></code></td>
-                    </tr>
-                    <tr>
-                        <th>Max Execution Time</th>
-                        <td><code><?php echo esc_html(ini_get('max_execution_time')); ?>s</code></td>
                     </tr>
                 </table>
 
@@ -1008,6 +1159,42 @@ class InstaMigrate {
                     <?php wp_nonce_field('insta_migrate_regen'); ?>
                     <p><input type="submit" name="regenerate_key" class="button" value="Regenerate API Key" /></p>
                 </form>
+
+                <?php $this->render_bridge_card(); ?>
+
+                <details style="border-top:1px solid #dcdcde;margin-top:16px;padding-top:12px;">
+                    <summary style="cursor:pointer;font-weight:600;">Server details</summary>
+                    <table class="form-table">
+                        <tr>
+                            <th>REST API Base</th>
+                            <td><code><?php echo esc_html($rest_url); ?></code></td>
+                        </tr>
+                        <tr>
+                            <th>Site URL</th>
+                            <td><code><?php echo esc_html($site_url); ?></code></td>
+                        </tr>
+                        <tr>
+                            <th>WP Content Dir</th>
+                            <td><code><?php echo esc_html($this->content_dir()); ?></code></td>
+                        </tr>
+                        <tr>
+                            <th>ABSPATH</th>
+                            <td><code><?php echo esc_html(ABSPATH); ?></code></td>
+                        </tr>
+                        <tr>
+                            <th>PHP Max Upload</th>
+                            <td><code><?php echo esc_html(ini_get('upload_max_filesize')); ?></code> (post_max_size: <?php echo esc_html(ini_get('post_max_size')); ?>)</td>
+                        </tr>
+                        <tr>
+                            <th>PHP Memory Limit</th>
+                            <td><code><?php echo esc_html(ini_get('memory_limit')); ?></code></td>
+                        </tr>
+                        <tr>
+                            <th>Max Execution Time</th>
+                            <td><code><?php echo esc_html(ini_get('max_execution_time')); ?>s</code></td>
+                        </tr>
+                    </table>
+                </details>
             </div>
 
             <div class="card" style="max-width:700px;padding:20px;margin-top:20px;">
@@ -1031,7 +1218,6 @@ class InstaMigrate {
                     <li><code>POST /files/fetch-probe</code> — Check this site can reach a source URL</li>
                     <li><code>POST /search-replace</code> — Domain search-replace in DB</li>
                     <li><code>POST /cache/clear</code> — Clear object, page-builder, rewrite and opcode caches</li>
-                    <li><code>POST /plugins/install-activate-plugin</code> — Install &amp; activate a plugin</li>
                     <li><code>POST /plugins/deactivate-plugin</code> — Deactivate plugins</li>
                     <li><code>POST /plugins/delete-plugin</code> — Deactivate + delete plugins</li>
                     <li><code>POST /theme/activate</code> — Activate a bundled theme</li>
@@ -1042,8 +1228,6 @@ class InstaMigrate {
                 </ul>
                 <p><em>All endpoints require header: <code>X-Insta-Key: YOUR_API_KEY</code>, or <code>?api_key=YOUR_API_KEY</code> as a fallback where a CDN strips custom headers. <code>/api-key</code> is the exception &mdash; it requires WordPress Application Password authentication.</em></p>
             </div>
-
-            <?php $this->render_bridge_card(); ?>
 
             <div class="card" style="max-width:700px;padding:20px;margin-top:20px;border-left:4px solid #dc3232;">
                 <h2>&#9888; Security Warning</h2>
@@ -1064,7 +1248,6 @@ class InstaMigrate {
         $active = !empty($cfg['active']);
         $tracker_url   = (isset($cfg['tracker_url']) ? $cfg['tracker_url'] : '');
         $migration_id  = (isset($cfg['migration_id']) ? $cfg['migration_id'] : '');
-        $origin_ip     = (isset($cfg['origin_ip']) ? $cfg['origin_ip'] : ((isset($_SERVER['SERVER_ADDR']) ? $_SERVER['SERVER_ADDR'] : '')));
         $last_tick     = (isset($state['last_tick_at']) ? $state['last_tick_at'] : null);
         $last_action   = (isset($state['last_action']) ? $state['last_action'] : '');
         $last_error    = (isset($state['last_error']) ? $state['last_error'] : '');
@@ -1074,77 +1257,37 @@ class InstaMigrate {
         $stop_url     = admin_url('admin-post.php?action=instamigrate_bridge_stop');
         $discover_url = admin_url('admin-post.php?action=instamigrate_bridge_discover');
         $last_disc    = get_option('insta_migrate_last_discover', null);
+        $allowed      = $this->bridge_allowed();
+        $consent      = $allowed ? $this->bridge_load_consent() : null;
+        $allow_url    = admin_url('admin-post.php?action=instamigrate_bridge_allow');
+        $disallow_url = admin_url('admin-post.php?action=instamigrate_bridge_disallow');
         ?>
-        <div class="card" style="max-width:700px;padding:20px;margin-top:20px;border-left:4px solid <?php echo $active ? '#46b450' : '#ccc'; ?>;">
-            <h2>Bridge Mode <?php if ($active) echo '<span style="color:#46b450;font-size:14px;">&#9679; ACTIVE</span>'; ?></h2>
-            <p><em>Outbound-driven migration. The plugin polls a tracker server for commands instead of accepting inbound API calls. Use this when the site is behind Cloudflare or another inbound filter that blocks the migration agent.</em></p>
+        <style>
+            .instamigrate-switch{position:relative;display:inline-block;width:40px;height:22px;vertical-align:middle;}
+            .instamigrate-switch input{opacity:0;width:0;height:0;margin:0;}
+            .instamigrate-switch span{position:absolute;cursor:pointer;top:0;left:0;right:0;bottom:0;background:#c3c4c7;border-radius:22px;transition:.2s;}
+            .instamigrate-switch span:before{content:"";position:absolute;height:16px;width:16px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s;}
+            .instamigrate-switch input:checked + span{background:#2271b1;}
+            .instamigrate-switch input:checked + span:before{transform:translateX(18px);}
+            .instamigrate-switch input:focus + span{box-shadow:0 0 0 2px #fff,0 0 0 4px #2271b1;}
+        </style>
+        <div style="border-top:1px solid #dcdcde;margin-top:16px;padding-top:4px;">
+            <form method="post" action="<?php echo esc_url($allowed ? $disallow_url : $allow_url); ?>" style="display:flex;align-items:center;gap:12px;margin:12px 0 4px;">
+                <?php wp_nonce_field($allowed ? 'insta_migrate_bridge_disallow' : 'insta_migrate_bridge_allow'); ?>
+                <strong style="font-size:14px;">Bridge Mode</strong>
+                <?php if ($allowed): ?>
+                    <label class="instamigrate-switch"><input type="checkbox" checked="checked" aria-label="Bridge Mode" onchange="this.form.submit();" /><span></span></label>
+                    <span>On</span>
+                    <noscript><input type="submit" class="button" value="Turn Bridge Mode off" /></noscript>
+                <?php else: ?>
+                    <input type="hidden" name="bridge_consent" value="1" />
+                    <label class="instamigrate-switch"><input type="checkbox" aria-label="Bridge Mode" onchange="this.form.submit();" /><span></span></label>
+                    <span>Off</span>
+                    <noscript><input type="submit" class="button" value="Allow Bridge Mode" /></noscript>
+                <?php endif; ?>
+            </form>
+            <p class="description" style="margin-top:0;">When a firewall blocks the migration, the plugin contacts the InstaWP migration service, which can then copy and change this site&#8217;s files and database to complete it.</p>
 
-            <?php if ($active): ?>
-                <table class="form-table">
-                    <tr><th>Tracker</th><td><code><?php echo esc_html($tracker_url); ?></code></td></tr>
-                    <tr><th>Migration ID</th><td><code><?php echo esc_html($migration_id); ?></code></td></tr>
-                    <tr><th>Origin IP</th><td><code><?php echo esc_html($origin_ip); ?></code></td></tr>
-                    <tr><th>Ticks executed</th><td><?php echo $tick_count; ?></td></tr>
-                    <tr><th>Last tick</th><td><?php echo $last_tick ? esc_html(human_time_diff($last_tick) . ' ago (' . gmdate('Y-m-d H:i:s', $last_tick) . ' UTC)') : 'never'; ?></td></tr>
-                    <tr><th>Last action</th><td><code><?php echo esc_html($last_action ?: '—'); ?></code></td></tr>
-                    <?php if ($last_error): ?>
-                        <tr><th>Last error</th><td style="color:#dc3232;"><code><?php echo esc_html($last_error); ?></code></td></tr>
-                    <?php endif; ?>
-                </table>
-                <form method="post" action="<?php echo esc_url($stop_url); ?>">
-                    <?php wp_nonce_field('insta_migrate_bridge_stop'); ?>
-                    <p><input type="submit" class="button" value="Stop Bridge" /></p>
-                </form>
-            <?php else: ?>
-                <div style="background:#f4f9fc;border:1px solid #c3d9e6;padding:12px 16px;margin-bottom:16px;border-radius:4px;">
-                    <strong>Auto-discover</strong> &mdash; this plugin checks the tracker every 5 minutes (and on every visit to this page) to see if a bridge migration has been assigned to this site. If one has, it'll start automatically; you don't need to fill in the form below.
-                    <?php
-                    if (is_array($last_disc) && !empty($last_disc['at'])) {
-                        $when   = (int) $last_disc['at'];
-                        $status = (string) ((isset($last_disc['status']) ? $last_disc['status'] : 'unknown'));
-                        $human  = human_time_diff($when) . ' ago';
-                        echo '<div style="margin-top:8px;font-size:13px;color:#444;">Last check: <code>' . esc_html($status) . '</code> &mdash; ' . esc_html($human) . '</div>';
-                    } else {
-                        echo '<div style="margin-top:8px;font-size:13px;color:#666;">Not checked yet.</div>';
-                    }
-                    ?>
-                    <form method="post" action="<?php echo esc_url($discover_url); ?>" style="margin-top:10px;">
-                        <?php wp_nonce_field('insta_migrate_bridge_discover'); ?>
-                        <input type="submit" class="button" value="Check now" />
-                    </form>
-                </div>
-                <details style="margin-bottom:16px;">
-                    <summary style="cursor:pointer;color:#555;">Or start manually (advanced)</summary>
-                <form method="post" action="<?php echo esc_url($start_url); ?>">
-                    <?php wp_nonce_field('insta_migrate_bridge_start'); ?>
-                    <table class="form-table">
-                        <tr>
-                            <th><label for="tracker_url">Tracker URL</label></th>
-                            <td><input type="url" name="tracker_url" id="tracker_url" class="regular-text" required
-                                placeholder="https://migrate.instawp.io"
-                                value="<?php echo esc_attr($tracker_url); ?>" /></td>
-                        </tr>
-                        <tr>
-                            <th><label for="migration_id">Migration ID</label></th>
-                            <td><input type="text" name="migration_id" id="migration_id" class="regular-text" required
-                                value="<?php echo esc_attr($migration_id); ?>" /></td>
-                        </tr>
-                        <tr>
-                            <th><label for="bridge_secret">Shared Secret</label></th>
-                            <td><input type="text" name="bridge_secret" id="bridge_secret" class="regular-text" required />
-                                <p class="description">Shared with the tracker. Used to authenticate outbound and inbound bridge traffic.</p></td>
-                        </tr>
-                        <tr>
-                            <th><label for="origin_ip">Origin IP (optional)</label></th>
-                            <td><input type="text" name="origin_ip" id="origin_ip" class="regular-text"
-                                placeholder="<?php echo esc_attr((isset($_SERVER['SERVER_ADDR']) ? $_SERVER['SERVER_ADDR'] : '')); ?>" />
-                                <p class="description">Leave blank to auto-detect from <code>SERVER_ADDR</code>. The plugin uses this IP to bypass Cloudflare when triggering itself.</p></td>
-                        </tr>
-                    </table>
-                    <p><input type="submit" class="button button-primary" value="Start Bridge" /></p>
-                </form>
-                </details>
-            <?php endif; ?>
         </div>
         <?php
     }
@@ -1162,51 +1305,79 @@ class InstaMigrate {
      *     "started_at":   unix timestamp
      *   }
      */
-    private function bridge_load_config() {
-        if (!file_exists(INSTA_MIGRATE_BRIDGE_CONFIG_FILE)) {
+    /**
+     * Path of one of the bridge's own files in the random temp folder (1.9.8), or false when the
+     * folder name cannot be made. $which: config | state | consent.
+     */
+    private function bridge_file($which) {
+        $names = [
+            'config'  => 'bridge-config.json',
+            'state'   => 'bridge-state.json',
+            'consent' => 'bridge-consent.json',
+        ];
+        $dir = $this->tmp_dir();
+        if (is_wp_error($dir) || !isset($names[$which])) {
+            return false;
+        }
+        return $dir . '/' . $names[$which];
+    }
+
+    /** Write one of the bridge's own files, creating the temp folder and its guards first (0600). */
+    private function bridge_write_file($which, $data) {
+        $dir = $this->prepare_tmp_dir();
+        $file = $this->bridge_file($which);
+        if (is_wp_error($dir) || $file === false) {
+            return false;
+        }
+        $ok = @file_put_contents($file, wp_json_encode($data, JSON_PRETTY_PRINT));
+        if ($ok === false) {
+            return false;
+        }
+        self::chmod_safe($file, 0600);
+        return true;
+    }
+
+    /** Decoded contents of one of the bridge's own files, or null. */
+    private function bridge_read_file($which) {
+        $file = $this->bridge_file($which);
+        if ($file === false || !is_file($file)) {
             return null;
         }
-        $raw = @file_get_contents(INSTA_MIGRATE_BRIDGE_CONFIG_FILE);
-        $cfg = $raw ? json_decode($raw, true) : null;
-        return is_array($cfg) ? $cfg : null;
+        $raw  = @file_get_contents($file);
+        $data = $raw ? json_decode($raw, true) : null;
+        return is_array($data) ? $data : null;
+    }
+
+    private function bridge_unlink_file($which) {
+        $file = $this->bridge_file($which);
+        if ($file !== false && file_exists($file)) {
+            wp_delete_file($file);
+        }
+    }
+
+    private function bridge_load_config() {
+        return $this->bridge_read_file('config');
     }
 
     private function bridge_save_config($cfg) {
-        $dir = dirname(INSTA_MIGRATE_BRIDGE_CONFIG_FILE);
-        if (!file_exists($dir)) {
-            wp_mkdir_p($dir);
-        }
-        $ok = @file_put_contents(INSTA_MIGRATE_BRIDGE_CONFIG_FILE, wp_json_encode($cfg, JSON_PRETTY_PRINT));
-        if ($ok !== false) {
-            self::chmod_safe(INSTA_MIGRATE_BRIDGE_CONFIG_FILE, 0600);
-        }
-        return $ok !== false;
+        return $this->bridge_write_file('config', $cfg);
     }
 
     private function bridge_delete_config() {
-        if (file_exists(INSTA_MIGRATE_BRIDGE_CONFIG_FILE)) {
-            @unlink(INSTA_MIGRATE_BRIDGE_CONFIG_FILE);
-        }
-        if (file_exists(INSTA_MIGRATE_BRIDGE_STATE_FILE)) {
-            @unlink(INSTA_MIGRATE_BRIDGE_STATE_FILE);
-        }
+        $this->bridge_unlink_file('config');
+        $this->bridge_unlink_file('state');
     }
 
     /**
      * State file — updated on every tick. Tracks progress and last error.
      */
     private function bridge_load_state() {
-        if (!file_exists(INSTA_MIGRATE_BRIDGE_STATE_FILE)) {
-            return [];
-        }
-        $raw = @file_get_contents(INSTA_MIGRATE_BRIDGE_STATE_FILE);
-        $st = $raw ? json_decode($raw, true) : null;
+        $st = $this->bridge_read_file('state');
         return is_array($st) ? $st : [];
     }
 
     private function bridge_save_state($state) {
-        @file_put_contents(INSTA_MIGRATE_BRIDGE_STATE_FILE, wp_json_encode($state, JSON_PRETTY_PRINT));
-        self::chmod_safe(INSTA_MIGRATE_BRIDGE_STATE_FILE, 0600);
+        $this->bridge_write_file('state', $state);
     }
 
     /**
@@ -1218,6 +1389,9 @@ class InstaMigrate {
             wp_die('Insufficient permissions.', 403);
         }
         check_admin_referer('insta_migrate_bridge_start');
+        if (!$this->bridge_allowed()) {
+            wp_die('Bridge Mode is off. Allow it on the InstaMigrate settings page first.', 403);
+        }
 
         $tracker_url  = esc_url_raw(wp_unslash((isset($_POST['tracker_url']) ? $_POST['tracker_url'] : '')));
         $migration_id = sanitize_text_field(wp_unslash((isset($_POST['migration_id']) ? $_POST['migration_id'] : '')));
@@ -1230,7 +1404,7 @@ class InstaMigrate {
 
         // Auto-detect origin IP if not provided.
         if (!$origin_ip) {
-            $origin_ip = (isset($_SERVER['SERVER_ADDR']) ? $_SERVER['SERVER_ADDR'] : '');
+            $origin_ip = self::server_ip();
             if (!$origin_ip) {
                 $origin_ip = @gethostbyname(gethostname()) ?: '';
             }
@@ -1283,8 +1457,138 @@ class InstaMigrate {
             $this->bridge_save_config($cfg);
         }
         wp_clear_scheduled_hook(INSTA_MIGRATE_BRIDGE_CRON_HOOK);
+        $this->bridge_revoke_consent();
 
         wp_safe_redirect(add_query_arg('bridge', 'stopped', wp_get_referer() ?: admin_url()));
+        exit;
+    }
+
+    // ─── Bridge approval (1.9.7) ─────────────────────────────────
+    //
+    // Bridge Mode lets the migration service drive this site through outbound polling. Up to 1.9.6
+    // the plugin asked the service for work every five minutes from activation on and started a
+    // bridge by itself. Now nothing here contacts the service, and no bridge instruction is carried
+    // out, unless an administrator has allowed Bridge Mode on the settings page. The approval ends
+    // when the bridge stops, when the administrator turns it off, on deactivation, or after
+    // INSTA_MIGRATE_BRIDGE_CONSENT_TTL without bridge activity.
+
+    private function bridge_load_consent() {
+        $c = $this->bridge_read_file('consent');
+        return (is_array($c) && !empty($c['allowed_at'])) ? $c : null;
+    }
+
+    /** True while an administrator's approval is on file and has not lapsed. A lapsed one is removed. */
+    private function bridge_allowed() {
+        $c = $this->bridge_load_consent();
+        if (!$c) {
+            return false;
+        }
+        $now = time();
+        $ref = (int) $c['allowed_at'];
+        if ($ref > $now + 300) {
+            $this->bridge_revoke_consent(); // a time in the future is not an approval
+            return false;
+        }
+        $cfg = $this->bridge_load_config();
+        if ($cfg && !empty($cfg['active'])) {
+            // A running bridge keeps the approval alive while it is carrying out migration steps.
+            // Each step re-stamps the approval file (bridge_mark_activity()); waiting for work does not.
+            $consent_file = $this->bridge_file('consent');
+            $touched = 0;
+            if ($consent_file !== false) {
+                clearstatcache(true, $consent_file);
+                $touched = (int) @filemtime($consent_file);
+            }
+            $started = (int) (isset($cfg['started_at']) ? $cfg['started_at'] : 0);
+            foreach ([$touched, $started] as $t) {
+                if ($t > $ref && $t <= $now + 300) {
+                    $ref = $t;
+                }
+            }
+        }
+        if ($now - $ref < INSTA_MIGRATE_BRIDGE_CONSENT_TTL) {
+            return true;
+        }
+        $this->bridge_revoke_consent();
+        return false;
+    }
+
+    private function bridge_grant_consent() {
+        $ok = $this->bridge_write_file('consent', [
+            'allowed_at' => time(),
+            'user_id'    => get_current_user_id(),
+        ]);
+        if (!$ok) {
+            return false;
+        }
+        if (!wp_next_scheduled(INSTA_MIGRATE_DISCOVER_CRON_HOOK)) {
+            wp_schedule_event(time() + 60, 'five_minutes', INSTA_MIGRATE_DISCOVER_CRON_HOOK);
+        }
+        return true;
+    }
+
+    /** A migration step is being carried out: note the time on the approval file (see bridge_allowed()). */
+    private function bridge_mark_activity() {
+        $file = $this->bridge_file('consent');
+        if ($file !== false && file_exists($file)) {
+            self::touch_safe($file);
+        }
+    }
+
+    /** Remove the approval, the scheduled tracker check, and stop a bridge that is running. */
+    private function bridge_revoke_consent() {
+        $this->bridge_unlink_file('consent');
+        wp_clear_scheduled_hook(INSTA_MIGRATE_DISCOVER_CRON_HOOK);
+        $cfg = $this->bridge_load_config();
+        if ($cfg && !empty($cfg['active'])) {
+            $cfg['active'] = false;
+            $this->bridge_save_config($cfg);
+        }
+        wp_clear_scheduled_hook(INSTA_MIGRATE_BRIDGE_CRON_HOOK);
+    }
+
+    /** init: the scheduled tracker check exists only while Bridge Mode is allowed. */
+    public function bridge_sync_schedule() {
+        if ($this->bridge_allowed()) {
+            $cfg = $this->bridge_load_config();
+            if ((!$cfg || empty($cfg['active'])) && !wp_next_scheduled(INSTA_MIGRATE_DISCOVER_CRON_HOOK)) {
+                wp_schedule_event(time() + 60, 'five_minutes', INSTA_MIGRATE_DISCOVER_CRON_HOOK);
+            }
+            return;
+        }
+        if (wp_next_scheduled(INSTA_MIGRATE_DISCOVER_CRON_HOOK)) {
+            wp_clear_scheduled_hook(INSTA_MIGRATE_DISCOVER_CRON_HOOK);
+        }
+        $cfg = $this->bridge_load_config();
+        if ($cfg && !empty($cfg['active'])) {
+            $this->bridge_revoke_consent(); // a bridge with no approval on file does not keep running
+        }
+    }
+
+    /** Admin-post handler: the administrator allows Bridge Mode. */
+    public function bridge_handle_allow() {
+        if (!current_user_can(is_multisite() ? 'manage_network' : 'manage_options')) {
+            wp_die('Insufficient permissions.', 403);
+        }
+        check_admin_referer('insta_migrate_bridge_allow');
+        if (empty($_POST['bridge_consent'])) {
+            wp_die('Confirm to turn Bridge Mode on.', 400);
+        }
+        if (!$this->bridge_grant_consent()) {
+            wp_die('Could not save the Bridge Mode approval (wp-content is not writable).', 500);
+        }
+        wp_safe_redirect(add_query_arg('bridge', 'allowed', wp_get_referer() ?: admin_url()));
+        exit;
+    }
+
+    /** Admin-post handler: the administrator turns Bridge Mode off. */
+    public function bridge_handle_disallow() {
+        if (!current_user_can(is_multisite() ? 'manage_network' : 'manage_options')) {
+            wp_die('Insufficient permissions.', 403);
+        }
+        check_admin_referer('insta_migrate_bridge_disallow');
+        $this->bridge_revoke_consent();
+        wp_safe_redirect(add_query_arg('bridge', 'off', wp_get_referer() ?: admin_url()));
         exit;
     }
 
@@ -1299,8 +1603,8 @@ class InstaMigrate {
     // Security model:
     // - Discover URL is pinned via INSTA_MIGRATE_DISCOVER_URL (no override accepted
     //   from the response body) and is HTTPS with cert verification on.
-    // - Auth is the plugin's own API key — same credential that already grants full
-    //   plugin access, so this doesn't widen the threat surface.
+    // - Runs only while an administrator has allowed Bridge Mode (1.9.7).
+    // - Auth is a SHA-256 fingerprint of the plugin's own API key; the key itself is not sent.
     // - Plugin verifies the response site_url (if present) matches its own home_url
     //   to defend against cross-site config replay.
     // - 60s rate limit on outbound calls (transient) — manual button bypasses.
@@ -1314,6 +1618,9 @@ class InstaMigrate {
      * @param bool   $force  Bypass the 60s rate limit (manual button only).
      */
     private function bridge_try_discover($source = 'unknown', $force = false) {
+        if (!$this->bridge_allowed()) {
+            return ['status' => 'not_allowed', 'at' => time()]; // 1.9.7: no request leaves the site
+        }
         $cfg = $this->bridge_load_config();
         if ($cfg && !empty($cfg['active'])) {
             return ['status' => 'already_active', 'at' => time()];
@@ -1335,7 +1642,9 @@ class InstaMigrate {
         $home_url = home_url();
         $body = wp_json_encode([
             'site_url'       => $home_url,
-            'api_key'        => $api_key,
+            // 1.9.7: a SHA-256 fingerprint, not the key. The service compares it with the fingerprint
+            // of the key it already holds for this site.
+            'api_key_sha256' => hash('sha256', $api_key),
             'plugin_version' => INSTA_MIGRATE_VERSION,
         ]);
 
@@ -1392,7 +1701,7 @@ class InstaMigrate {
         $tracker_url = rtrim(preg_replace('#/api/bridge/discover.*$#', '', INSTA_MIGRATE_DISCOVER_URL), '/');
 
         // Auto-detect origin IP, same as bridge_handle_start.
-        $origin_ip = (isset($_SERVER['SERVER_ADDR']) ? $_SERVER['SERVER_ADDR'] : '');
+        $origin_ip = self::server_ip();
         if (!$origin_ip) {
             $origin_ip = @gethostbyname(gethostname()) ?: '';
         }
@@ -1445,6 +1754,7 @@ class InstaMigrate {
      */
     public function maybe_discover_on_admin() {
         if (!current_user_can(is_multisite() ? 'manage_network' : 'manage_options')) return;
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only: only which admin page is open (the user's capability is checked above); nothing is changed from the value.
         $page = isset($_GET['page']) ? sanitize_text_field(wp_unslash($_GET['page'])) : '';
         if ($page !== 'insta-migrate') return;
         $this->bridge_try_discover('admin_view');
@@ -1470,7 +1780,7 @@ class InstaMigrate {
      */
     public function bridge_safety_tick() {
         $cfg = $this->bridge_load_config();
-        if (!$cfg || empty($cfg['active'])) {
+        if (!$cfg || empty($cfg['active']) || !$this->bridge_allowed()) {
             wp_clear_scheduled_hook(INSTA_MIGRATE_BRIDGE_CRON_HOOK);
             return;
         }
@@ -1487,8 +1797,9 @@ class InstaMigrate {
      * origin IP directly, bypassing any DNS-level filters (Cloudflare, etc.).
      */
     private function bridge_self_trigger() {
+        // phpcs:disable WordPress.WP.AlternativeFunctions.curl_curl_init, WordPress.WP.AlternativeFunctions.curl_curl_setopt_array, WordPress.WP.AlternativeFunctions.curl_curl_exec, WordPress.WP.AlternativeFunctions.curl_curl_close -- The tick is sent to this server's own IP address (CURLOPT_RESOLVE) without waiting for the reply; the WordPress HTTP API cannot choose the IP address to connect to.
         $cfg = $this->bridge_load_config();
-        if (!$cfg || empty($cfg['active'])) return;
+        if (!$cfg || empty($cfg['active']) || !$this->bridge_allowed()) return;
 
         // Resolve the site URL to the origin IP, not the DNS-advertised (CF) IP.
         $tick_url = trailingslashit(home_url()) . 'wp-json/insta-migrate/v1/bridge/tick';
@@ -1517,6 +1828,7 @@ class InstaMigrate {
         ]);
         curl_exec($ch);
         curl_close($ch);
+        // phpcs:enable WordPress.WP.AlternativeFunctions.curl_curl_init, WordPress.WP.AlternativeFunctions.curl_curl_setopt_array, WordPress.WP.AlternativeFunctions.curl_curl_exec, WordPress.WP.AlternativeFunctions.curl_curl_close
     }
 
     /**
@@ -1533,6 +1845,9 @@ class InstaMigrate {
         $cfg = $this->bridge_load_config();
         if (!$cfg || empty($cfg['active'])) {
             return new WP_Error('bridge_inactive', 'Bridge is not active.', ['status' => 409]);
+        }
+        if (!$this->bridge_allowed()) {
+            return new WP_Error('bridge_not_allowed', 'Bridge Mode is off. An administrator must allow it on the InstaMigrate settings page.', ['status' => 409]);
         }
         if (!$this->bridge_secret_matches($request, $cfg)) {
             return new WP_Error('unauthorized', 'Invalid bridge secret.', ['status' => 401]);
@@ -1581,6 +1896,7 @@ class InstaMigrate {
             header('Connection: close');
             header('Content-Length: ' . strlen($json));
         }
+        // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- A JSON reply built with wp_json_encode(); escaping would corrupt it, and wp_send_json() would end the request while the work continues after the reply.
         echo $json;
         if (function_exists('fastcgi_finish_request')) {
             @fastcgi_finish_request();
@@ -1597,6 +1913,12 @@ class InstaMigrate {
      * then fire the next tick via self-trigger.
      */
     private function bridge_do_tick($cfg) {
+        // 1.9.8: the config sits in the temp folder; a fresh file time keeps the 24 h sweep off it
+        // while the bridge runs.
+        $config_file = $this->bridge_file('config');
+        if ($config_file !== false && file_exists($config_file)) {
+            self::touch_safe($config_file);
+        }
         $state = $this->bridge_load_state();
         $state['last_tick_at'] = time();
         $state['tick_count']   = (int) ((isset($state['tick_count']) ? $state['tick_count'] : 0)) + 1;
@@ -1631,10 +1953,34 @@ class InstaMigrate {
             $this->bridge_save_config($cfg);
             wp_clear_scheduled_hook(INSTA_MIGRATE_BRIDGE_CRON_HOOK);
             $this->bridge_report($cfg, $cmd_id, ['ok' => true, 'stopped' => true]);
+            $this->bridge_revoke_consent(); // the migration is over, so the approval ends with it
             return;
         }
 
+        // The poll above can wait for half a minute. If Bridge Mode was turned off meanwhile, the
+        // instruction is dropped: nothing is carried out and nothing more is sent.
+        if (!$this->bridge_allowed()) {
+            return;
+        }
+        $this->bridge_mark_activity();
+
         $result = $this->bridge_dispatch($action, $params);
+
+        $config_file = $this->bridge_file('config');
+        $config_gone = ($config_file === false || !file_exists($config_file));
+        // 1.9.8: cleanup removes the temp folder, approval included, so its result is reported
+        // before the approval is looked at again.
+        if (!($config_gone && $action === 'cleanup') && !$this->bridge_allowed()) {
+            return; // turned off while the step ran
+        }
+        if ($config_gone) {
+            // The step removed the bridge config (cleanup, which removes the temp folder, or a
+            // delete of the file): report it, then end the approval exactly as a stop instruction does.
+            $this->bridge_report($cfg, $cmd_id, $result);
+            $this->bridge_delete_config(); // also drops the state file
+            $this->bridge_revoke_consent();
+            return;
+        }
 
         if (!empty($result['error'])) {
             $state['last_error'] = substr((string) $result['error'], 0, 255);
@@ -1758,42 +2104,42 @@ class InstaMigrate {
         if (!$url || !$dest) {
             return ['error' => 'url and dest are required'];
         }
-        $parent = dirname($dest);
-        if (!file_exists($parent)) {
-            wp_mkdir_p($parent);
+        // 1.9.7: a download lands only in the plugin's random temp folder (the /status temp_dir), the
+        // same place every other temp file has lived since 1.9.4. A bare file name is placed there.
+        if (!preg_match('#^https?://#i', (string) $url)) {
+            return ['error' => 'url_not_allowed: only http and https addresses are downloaded'];
         }
-        // A destination inside the plugin temp folder gets its guard files first (1.9.4, F2).
-        $guarded = $this->guard_dir($parent, false);
+        $dest = $this->bridge_tmp_path($dest);
+        if (is_wp_error($dest)) {
+            return ['error' => $dest->get_error_message()];
+        }
+        if (preg_match('/\\.(php\\d*|phtml|pht|phps|phar|shtml|cgi|pl|py|sh|asp|aspx|jsp|htaccess|htpasswd|user\\.ini)$/i', $dest) || in_array(basename($dest), array_keys(self::guard_files()), true)) {
+            return ['error' => 'dest_not_allowed: executable file types are not downloaded'];
+        }
+        // Its guard files first (1.9.4, F2); refuse when they cannot be written.
+        $guarded = $this->guard_dir(dirname($dest), true);
         if (is_wp_error($guarded)) {
             return ['error' => $guarded->get_error_message()];
         }
-        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Streaming write of large downloaded files.
-        $fp = fopen($dest, 'wb');
-        if (!$fp) {
-            return ['error' => "cannot_open_dest: $dest"];
-        }
-        $ch = curl_init($url);
-        $headers = ['User-Agent: InstaMigrate-Bridge/' . INSTA_MIGRATE_VERSION];
+        $headers = [];
         foreach ((array) ((isset($params['headers']) ? $params['headers'] : [])) as $k => $v) {
-            $headers[] = "$k: $v";
+            $headers[(string) $k] = (string) $v;
         }
-        curl_setopt_array($ch, [
-            CURLOPT_FILE           => $fp,
-            CURLOPT_FOLLOWLOCATION => true,
-            CURLOPT_CONNECTTIMEOUT => 20,
-            CURLOPT_TIMEOUT        => 600,
-            CURLOPT_HTTPHEADER     => $headers,
-            CURLOPT_FAILONERROR    => false,
+        // 1.9.8: WordPress's HTTP API, with the body streamed straight into $dest (never held in memory).
+        $resp = wp_remote_get($url, [
+            'stream'      => true,
+            'filename'    => $dest,
+            'timeout'     => 600,
+            'redirection' => 5,
+            'user-agent'  => 'InstaMigrate-Bridge/' . INSTA_MIGRATE_VERSION,
+            'headers'     => $headers,
         ]);
-        $ok   = curl_exec($ch);
-        $http = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-        $err  = curl_error($ch);
-        curl_close($ch);
-        fclose($fp);
+        $http = is_wp_error($resp) ? 0 : (int) wp_remote_retrieve_response_code($resp);
+        $err  = is_wp_error($resp) ? $resp->get_error_message() : '';
 
-        if ($ok === false || $http < 200 || $http >= 300) {
-            @unlink($dest);
-            return ['error' => "download_failed: http=$http curl=$err"];
+        if (is_wp_error($resp) || $http < 200 || $http >= 300) {
+            wp_delete_file($dest);
+            return ['error' => "download_failed: http=$http error=$err"];
         }
         $size   = filesize($dest);
         $result = ['ok' => true, 'dest' => $dest, 'size' => $size, 'http' => $http];
@@ -1802,7 +2148,7 @@ class InstaMigrate {
             $actual = hash_file('sha256', $dest);
             $result['sha256'] = $actual;
             if (!hash_equals(strtolower($params['expected_sha256']), strtolower($actual))) {
-                @unlink($dest);
+                wp_delete_file($dest);
                 return ['error' => 'sha256_mismatch', 'expected' => $params['expected_sha256'], 'actual' => $actual];
             }
         }
@@ -1826,6 +2172,7 @@ class InstaMigrate {
      * }
      */
     private function bridge_act_push_file($params) {
+        // phpcs:disable WordPress.WP.AlternativeFunctions.curl_curl_init, WordPress.WP.AlternativeFunctions.curl_curl_setopt_array, WordPress.WP.AlternativeFunctions.curl_curl_exec, WordPress.WP.AlternativeFunctions.curl_curl_getinfo, WordPress.WP.AlternativeFunctions.curl_curl_error, WordPress.WP.AlternativeFunctions.curl_curl_close -- Uploads a large file straight from disk (CURLFile); the WordPress HTTP API needs the whole request body in memory.
         $src        = (isset($params['src']) ? $params['src'] : '');
         $url        = (isset($params['url']) ? $params['url'] : '');
         $field      = (isset($params['field']) ? $params['field'] : 'file');
@@ -1836,7 +2183,13 @@ class InstaMigrate {
         if (!$src || !$url) {
             return ['error' => 'src and url are required'];
         }
-        if (!file_exists($src)) {
+        // 1.9.7: only a file in the plugin's random temp folder (a dump or archive this plugin made)
+        // can be sent out.
+        $src = $this->bridge_tmp_path($src);
+        if (is_wp_error($src)) {
+            return ['error' => $src->get_error_message()];
+        }
+        if (!is_file($src)) {
             return ['error' => "src_not_found: $src"];
         }
         if (!class_exists('CURLFile')) {
@@ -1886,20 +2239,35 @@ class InstaMigrate {
             'http'     => $http,
             'response' => $decoded !== null ? $decoded : substr((string) $body, 0, 500),
         ];
+        // phpcs:enable WordPress.WP.AlternativeFunctions.curl_curl_init, WordPress.WP.AlternativeFunctions.curl_curl_setopt_array, WordPress.WP.AlternativeFunctions.curl_curl_exec, WordPress.WP.AlternativeFunctions.curl_curl_getinfo, WordPress.WP.AlternativeFunctions.curl_curl_error, WordPress.WP.AlternativeFunctions.curl_curl_close
     }
 
     private function bridge_act_extract_archive($params) {
+        // 1.9.7: the archive must be in the plugin temp folder, the destination inside this site.
+        $archive = $this->bridge_tmp_path((isset($params['archive_path']) ? $params['archive_path'] : ''));
+        if (is_wp_error($archive)) {
+            return ['error' => $archive->get_error_message()];
+        }
+        $dest_dir = $this->bridge_site_path((isset($params['dest_dir']) ? $params['dest_dir'] : ''), false, true);
+        if (is_wp_error($dest_dir)) {
+            return ['error' => $dest_dir->get_error_message()];
+        }
         $req = new WP_REST_Request('POST', '/insta-migrate/v1/files/extract');
         $req->set_body_params([
-            'archive_path' => (isset($params['archive_path']) ? $params['archive_path'] : ''),
-            'dest_dir'     => (isset($params['dest_dir']) ? $params['dest_dir'] : ''),
+            'archive_path' => $archive,
+            'dest_dir'     => $dest_dir,
         ]);
         return $this->unwrap($this->route_files_extract($req));
     }
 
     private function bridge_act_import_db($params) {
+        // 1.9.7: only a dump in the plugin temp folder is imported.
+        $file = $this->bridge_tmp_path((isset($params['file_path']) ? $params['file_path'] : ''));
+        if (is_wp_error($file)) {
+            return ['error' => $file->get_error_message()];
+        }
         $req = new WP_REST_Request('POST', '/insta-migrate/v1/db/import');
-        $req->set_param('file_path', (isset($params['file_path']) ? $params['file_path'] : ''));
+        $req->set_param('file_path', $file);
         return $this->unwrap($this->route_db_import($req));
     }
 
@@ -1908,6 +2276,7 @@ class InstaMigrate {
      * activation injection, multisite domain fixes, etc.
      */
     private function bridge_act_db_query($params, $allow_write) {
+        // phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Migration work reads and writes the site's live tables directly; WordPress has no API for this, and cached results would be stale.
         global $wpdb;
         $query = (isset($params['query']) ? $params['query'] : '');
         if (!$query) return ['error' => 'query is required'];
@@ -1916,12 +2285,15 @@ class InstaMigrate {
             $upper   = strtoupper(ltrim($query));
             $is_read = strpos($upper, 'SELECT') === 0 || strpos($upper, 'SHOW') === 0 || strpos($upper, 'DESCRIBE') === 0;
             if (!$is_read) return ['error' => 'write_not_allowed'];
-            // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Migration diagnostics.
+            if (preg_match('/\\bINTO\\s+(OUTFILE|DUMPFILE)\\b/i', $query)) {
+                return ['error' => 'write_not_allowed'];
+            }
+            // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- The caller's own read-only SQL (SELECT/SHOW/DESCRIBE only, checked above); an approved, authenticated bridge command. A whole statement cannot go through prepare().
             $rows = $wpdb->get_results($query, ARRAY_A);
             return ['ok' => true, 'rows' => $rows, 'count' => is_array($rows) ? count($rows) : 0];
         }
 
-        // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Authenticated bridge write query.
+        // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- The caller's own SQL statement from an approved, authenticated bridge command (used for migration fixes such as plugin activation). A whole statement cannot go through prepare().
         $affected = $wpdb->query($query);
         return [
             'ok'        => $affected !== false,
@@ -1929,6 +2301,7 @@ class InstaMigrate {
             'error'     => $wpdb->last_error ?: null,
             'insert_id' => $wpdb->insert_id ?: null,
         ];
+        // phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
     }
 
     private function bridge_act_db_fix_prefix($params) {
@@ -1952,9 +2325,13 @@ class InstaMigrate {
     }
 
     private function bridge_act_files_search_replace($params) {
+        $directory = $this->bridge_site_path((isset($params['directory']) ? $params['directory'] : ''), false, true);
+        if (is_wp_error($directory)) {
+            return ['error' => $directory->get_error_message()];
+        }
         $req = new WP_REST_Request('POST', '/insta-migrate/v1/files/search-replace');
         $req->set_body_params([
-            'directory'  => (isset($params['directory']) ? $params['directory'] : ''),
+            'directory'  => $directory,
             'search'     => (isset($params['search']) ? $params['search'] : ''),
             'replace'    => (isset($params['replace']) ? $params['replace'] : ''),
             'extensions' => (isset($params['extensions']) ? $params['extensions'] : ['css', 'js', 'json']),
@@ -1964,29 +2341,139 @@ class InstaMigrate {
     }
 
     private function bridge_act_files_mkdir($params) {
+        $dir = $this->bridge_site_path((isset($params['path']) ? $params['path'] : ''), false, true);
+        if (is_wp_error($dir)) {
+            return ['error' => $dir->get_error_message()];
+        }
         $req = new WP_REST_Request('POST', '/insta-migrate/v1/files/mkdir');
-        $req->set_body_params(['path' => (isset($params['path']) ? $params['path'] : '')]);
+        $req->set_body_params(['path' => $dir]);
         return $this->unwrap($this->route_files_mkdir($req));
     }
 
     private function bridge_act_files_archive($params) {
+        // 1.9.7: only a folder of this site is archived.
+        $source_dir = $this->bridge_site_path((isset($params['source_dir']) ? $params['source_dir'] : ''), false, true);
+        if (is_wp_error($source_dir)) {
+            return ['error' => $source_dir->get_error_message()];
+        }
         $req = new WP_REST_Request('POST', '/insta-migrate/v1/files/archive');
         $req->set_body_params([
-            'source_dir' => (isset($params['source_dir']) ? $params['source_dir'] : ''),
+            'source_dir' => $source_dir,
             'format'     => (isset($params['format']) ? $params['format'] : 'tar.gz'),
         ]);
         return $this->unwrap($this->route_files_archive($req));
     }
 
     /**
-     * Write raw content to a file path. Parent dirs created as needed.
-     * Path is intentionally unrestricted — the bridge secret is the trust boundary.
-     * Used for wp-config.php edits, .htaccess rewrites, etc.
+     * $path made absolute inside the plugin's random temp folder, or WP_Error when it points anywhere
+     * else. A bare file name is placed in that folder. Used by download_file and push_file (1.9.7).
+     */
+    private function bridge_tmp_path($path) {
+        $tmp = $this->tmp_dir();
+        if (is_wp_error($tmp)) {
+            return $tmp;
+        }
+        $path = (string) $path;
+        if (strpos($path, '://') !== false) {
+            return new WP_Error('path_not_allowed', 'path_not_allowed: a plain file path is required.');
+        }
+        if (strpos($path, '/') === false && strpos($path, '\\') === false) {
+            $path = $tmp . '/' . $path;
+        }
+        if (is_link($path) && !file_exists($path)) {
+            return new WP_Error('path_not_allowed', 'path_not_allowed: the path is a broken link.');
+        }
+        $root = $this->resolve_path($tmp);
+        $real = $this->resolve_path($path);
+        if ($root === false || $real === false || strpos(wp_normalize_path($real), wp_normalize_path($root) . '/') !== 0) {
+            return new WP_Error('path_not_allowed', 'path_not_allowed: the path must be inside the plugin temp folder (see temp_dir in ping).');
+        }
+        return $real;
+    }
+
+    /**
+     * Check a path a bridge instruction wants to write or delete (1.9.7). It must sit inside this
+     * site: the WordPress folder, wp-content, the plugins folder or the uploads folder (each can be
+     * relocated, so each is listed), compared as real paths so a symlinked folder works. One file
+     * outside those is accepted for writing: wp-config.php one level above the WordPress folder,
+     * where WordPress itself looks for it. A relative path is taken from wp-content. A root folder
+     * itself is refused. Returns the path to act on, or WP_Error.
+     */
+    private function bridge_site_path($path, $for_write, $allow_root = false) {
+        $path = (string) $path;
+        if ($path === '') {
+            return new WP_Error('path_required', 'path is required');
+        }
+        if (strpos($path, '://') !== false) {
+            return new WP_Error('path_not_allowed', 'path_not_allowed: a plain file path is required.');
+        }
+        if (!preg_match('#^([\\\\/]|[A-Za-z]:[\\\\/])#', $path)) {
+            $path = rtrim($this->content_dir(), '/\\') . '/' . $path;
+        }
+        if (is_link($path) && !file_exists($path)) {
+            return new WP_Error('path_not_allowed', 'path_not_allowed: the path is a broken link.');
+        }
+        $real = $this->resolve_path($path);
+        if ($real === false) {
+            return new WP_Error('path_not_allowed', 'path_not_allowed: the path cannot be resolved.');
+        }
+        $real    = wp_normalize_path($real);
+        if ($for_write) {
+            // The Bridge Mode approval and the bridge's own config are not written by an instruction.
+            foreach ([$this->bridge_file('consent'), $this->bridge_file('config'), $this->bridge_file('state')] as $own) {
+                $own_real = $own === false ? false : $this->resolve_path($own);
+                if ($own_real !== false && $real === wp_normalize_path($own_real)) {
+                    return new WP_Error('path_not_allowed', 'path_not_allowed: this file belongs to the plugin.');
+                }
+            }
+        }
+        $uploads = wp_upload_dir();
+        $roots   = [ABSPATH, $this->content_dir(), $this->plugins_dir(), (isset($uploads['basedir']) ? $uploads['basedir'] : '')];
+        $inside  = false;
+        foreach ($roots as $root) {
+            $r = $root ? $this->resolve_path($root) : false;
+            if ($r === false) {
+                continue;
+            }
+            $r = rtrim(wp_normalize_path($r), '/');
+            if ($real === $r) {
+                if ($allow_root) {
+                    $inside = true;
+                    continue;
+                }
+                return new WP_Error('path_not_allowed', 'path_not_allowed: refusing to act on a site root folder.');
+            }
+            if (strpos($real, $r . '/') === 0) {
+                $inside = true;
+            }
+        }
+        if (!$inside && $for_write) {
+            // Same rule WordPress uses to decide that the file one level up is this site's config.
+            $above     = dirname(rtrim(ABSPATH, '/\\'));
+            $is_ours   = !file_exists(ABSPATH . 'wp-config.php') && !file_exists($above . '/wp-settings.php');
+            $cfg_above = $is_ours ? $this->resolve_path($above . '/wp-config.php') : false;
+            if ($cfg_above !== false && $real === wp_normalize_path($cfg_above)) {
+                $inside = true;
+            }
+        }
+        if (!$inside) {
+            return new WP_Error('path_not_allowed', 'path_not_allowed: the path is outside this WordPress site.');
+        }
+        return $path;
+    }
+
+    /**
+     * Write raw content to a file inside this site (see bridge_site_path()). Parent dirs created as
+     * needed. Used for wp-config.php edits, .htaccess rewrites, etc.
      */
     private function bridge_act_write_file($params) {
         $path    = (isset($params['path']) ? $params['path'] : '');
         $content = (isset($params['content']) ? $params['content'] : '');
         if (!$path) return ['error' => 'path is required'];
+        $path = $this->bridge_site_path($path, true);
+        if (is_wp_error($path)) {
+            return ['error' => $path->get_error_message()];
+        }
         $parent = dirname($path);
         if (!file_exists($parent)) {
             wp_mkdir_p($parent);
@@ -2003,13 +2490,38 @@ class InstaMigrate {
     private function bridge_act_delete_path($params) {
         $path = (isset($params['path']) ? $params['path'] : '');
         if (!$path) return ['error' => 'path is required'];
-        if (!file_exists($path)) return ['ok' => true, 'missing' => true];
-        if (is_dir($path)) {
-            $this->rmdir_recursive($path);
-        } else {
-            wp_delete_file($path);
+        $path = $this->bridge_site_path($path, false);
+        if (is_wp_error($path)) {
+            return ['error' => $path->get_error_message()];
         }
-        return ['ok' => true, 'path' => $path, 'removed' => !file_exists($path)];
+        if (!file_exists($path) && !is_link($path)) return ['ok' => true, 'missing' => true];
+        $this->bridge_remove($path);
+        return ['ok' => true, 'path' => $path, 'removed' => !file_exists($path) && !is_link($path)];
+    }
+
+    /**
+     * Delete a file or folder for delete_path (1.9.7). A symbolic link is removed as a link and never
+     * followed, so a link inside the site that points elsewhere cannot take the delete outside it.
+     */
+    private function bridge_remove($path, $depth = 0) {
+        if (is_link($path) || !is_dir($path)) {
+            wp_delete_file($path);
+            return;
+        }
+        if ($depth > 64) {
+            return;
+        }
+        $items = @scandir($path);
+        if (is_array($items)) {
+            foreach ($items as $item) {
+                if ($item === '.' || $item === '..') continue;
+                $this->bridge_remove($path . '/' . $item, $depth + 1);
+            }
+        }
+        $wp_filesystem = $this->init_filesystem();
+        if ($wp_filesystem) {
+            $wp_filesystem->rmdir($path);
+        }
     }
 
     /**
@@ -2167,12 +2679,6 @@ class InstaMigrate {
             'permission_callback' => '__return_true',
         ]);
 
-        register_rest_route($namespace, '/plugins/install-activate-plugin', [
-            'methods'             => 'POST',
-            'callback'            => [$this, 'install_activate_plugin'],
-            'permission_callback' => [$this, 'check_auth'],
-        ]);
-
         register_rest_route($namespace, '/plugins/delete-plugin', [
             'methods'             => 'POST',
             'callback'            => [$this, 'delete_plugin'],
@@ -2272,6 +2778,7 @@ class InstaMigrate {
      * @return bool
      */
     private function request_has_valid_api_key(WP_REST_Request $request) {
+        // phpcs:disable WordPress.Security.NonceVerification.Recommended -- This plugin's REST routes are authenticated by its API key, checked here; they are called by the migration service, not from a form, so no nonce applies.
         // Method 1: X-Insta-Key header
         $provided = $request->get_header('X-Insta-Key');
 
@@ -2293,6 +2800,7 @@ class InstaMigrate {
         // A non-string value (e.g. api_key[]=x) is not a key; hash_equals() would throw on it.
         return is_string($provided) && $provided !== '' && is_string($stored) && $stored !== ''
             && hash_equals($stored, $provided);
+        // phpcs:enable WordPress.Security.NonceVerification.Recommended
     }
 
     // ─── REST authentication gate ────────────────────────────────
@@ -2415,7 +2923,12 @@ class InstaMigrate {
      * @return WP_REST_Request
      */
     private function rest_request_from_globals($route) {
-        $method  = isset($_SERVER['REQUEST_METHOD']) ? strtoupper((string) $_SERVER['REQUEST_METHOD']) : 'GET';
+        // phpcs:disable WordPress.Security.NonceVerification.Recommended, WordPress.Security.NonceVerification.Missing -- Rebuilds the request for this plugin's own REST routes, each of which checks the API key; called by the migration service, not from a form, so no nonce applies.
+        // 1.9.8: only the methods a REST route uses; anything else is treated as GET.
+        $method  = isset($_SERVER['REQUEST_METHOD']) ? strtoupper(sanitize_key(wp_unslash($_SERVER['REQUEST_METHOD']))) : 'GET';
+        if (!in_array($method, ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'], true)) {
+            $method = 'GET';
+        }
         $request = new WP_REST_Request($method, $route);
         $request->set_headers(rest_get_server()->get_headers(wp_unslash($_SERVER)));
         $request->set_query_params(wp_unslash($_GET));
@@ -2429,6 +2942,7 @@ class InstaMigrate {
             $request->set_body(WP_REST_Server::get_raw_data());
         }
         return $request;
+        // phpcs:enable WordPress.Security.NonceVerification.Recommended, WordPress.Security.NonceVerification.Missing
     }
 
     /**
@@ -2479,7 +2993,7 @@ class InstaMigrate {
             'site_url'     => get_site_url(),
             'home_url'     => get_home_url(),
             'abspath'      => ABSPATH,
-            'wp_content'   => WP_CONTENT_DIR,
+            'wp_content'   => $this->content_dir(),
             'uploads_dir'  => wp_upload_dir()['basedir'],
             'table_prefix' => $wpdb->prefix,
             'db_name'      => DB_NAME,
@@ -2536,7 +3050,7 @@ class InstaMigrate {
     //                                          BEFORE it records it as active, so a fatal on load
     //                                          leaves the site exactly as it was.
     //   kind=theme     target=<stylesheet>     switch_theme(); reverted to the previous theme.
-    //   kind=mu_plugin target=mu-plugins/<x>   from=<held path>  — moved into place by rename().
+    //   kind=mu_plugin target=mu-plugins/<x>   from=<held path>  — moved into place.
     //   kind=dropin    target=<drop-in file>   from=<held path>  — object-cache.php etc.
     //                  (mu-plugins and drop-ins load on every request whether "active" or not, so
     //                  the caller keeps them under a held name until they pass this check.)
@@ -2584,7 +3098,7 @@ class InstaMigrate {
             return;
         }
         $token = get_option('insta_migrate_health_token');
-        if (!is_string($token) || $token === '' || !hash_equals($token, (string) $_SERVER['HTTP_X_INSTAMIGRATE_HEALTH'])) {
+        if (!is_string($token) || $token === '' || !hash_equals($token, (string) wp_unslash($_SERVER['HTTP_X_INSTAMIGRATE_HEALTH']))) {
             return;
         }
         // Proof of life, and let the real page render instead of a canonical redirect (mid-migration
@@ -2624,34 +3138,42 @@ class InstaMigrate {
         });
     }
 
-    /** The base URL the site answers on, for the loopback health check. */
+    /** This server's own IP address from SERVER_ADDR, or '' when it is not a valid IP (1.9.8). */
+    private static function server_ip() {
+        $ip = isset($_SERVER['SERVER_ADDR']) ? trim(sanitize_text_field(wp_unslash($_SERVER['SERVER_ADDR']))) : '';
+        return filter_var($ip, FILTER_VALIDATE_IP) ? $ip : '';
+    }
+
+    /**
+     * The base URL for the loopback health check (1.9.8). No request header is used: the default is
+     * the address recorded while home_url() was still this site's own (record_site_url()), so a
+     * check never follows the Host header a caller sent. A caller may name check_url, but only on the
+     * recorded host, home_url() or site_url().
+     */
     private function health_base_url(WP_REST_Request $request) {
+        $recorded = $this->get_site_url_raw();
         $hosts = [];
-        foreach ([home_url(), site_url()] as $u) {
-            $h = parse_url($u, PHP_URL_HOST);
+        foreach ([$recorded, home_url(), site_url()] as $u) {
+            $h = $u ? wp_parse_url($u, PHP_URL_HOST) : '';
             if ($h) { $hosts[] = strtolower($h); }
         }
-        $req_host = isset($_SERVER['HTTP_HOST']) ? strtolower(preg_replace('/:\d+$/', '', (string) $_SERVER['HTTP_HOST'])) : '';
-        if ($req_host !== '') { $hosts[] = $req_host; }
 
         $given = (string) $request->get_param('check_url');
         if ($given !== '') {
-            $p = parse_url($given);
+            $p = wp_parse_url($given);
             // Only this site's own hosts: the route must never become a request-anything proxy.
-            if (empty($p['scheme']) || !in_array($p['scheme'], ['http', 'https'], true) || empty($p['host'])
+            if (!is_array($p) || empty($p['scheme']) || !in_array(strtolower($p['scheme']), ['http', 'https'], true) || empty($p['host'])
                 || !in_array(strtolower($p['host']), $hosts, true)) {
                 return new WP_Error('invalid_check_url', 'check_url must be this site\'s own http(s) address.', ['status' => 400]);
             }
-            return rtrim($p['scheme'] . '://' . $p['host'] . (isset($p['port']) ? ':' . $p['port'] : ''), '/');
+            return rtrim(strtolower($p['scheme']) . '://' . strtolower($p['host']) . (isset($p['port']) ? ':' . (int) $p['port'] : ''), '/');
         }
-        // Default: the address this request arrived on. home_url() is wrong mid-migration — it still
-        // names the SOURCE site until search-replace runs. Behind a TLS-terminating proxy is_ssl()
-        // is false, so trust the proxy's own scheme header too.
-        if (isset($_SERVER['HTTP_HOST']) && $_SERVER['HTTP_HOST'] !== '') {
-            $https = is_ssl() || (isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower((string) $_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https');
-            return ($https ? 'https' : 'http') . '://' . $_SERVER['HTTP_HOST'];
+        $base = ($recorded !== '') ? $recorded : rtrim(home_url(), '/');
+        // A site that answers this request over HTTPS is checked over HTTPS.
+        if (is_ssl() && stripos($base, 'http://') === 0) {
+            $base = 'https://' . substr($base, 7);
         }
-        return rtrim(home_url(), '/');
+        return rtrim($base, '/');
     }
 
     /**
@@ -2680,7 +3202,7 @@ class InstaMigrate {
             // One redirect to the SAME host (a proxy's http -> https) is followed; anything else is not.
             if (!is_wp_error($r) && in_array((int) wp_remote_retrieve_response_code($r), [301, 302, 307, 308], true)) {
                 $loc = (string) wp_remote_retrieve_header($r, 'location');
-                if ($loc !== '' && strtolower((string) parse_url($loc, PHP_URL_HOST)) === strtolower((string) parse_url($base, PHP_URL_HOST))) {
+                if ($loc !== '' && strtolower((string) wp_parse_url($loc, PHP_URL_HOST)) === strtolower((string) wp_parse_url($base, PHP_URL_HOST))) {
                     $r = wp_remote_get($loc, $args);
                 }
             }
@@ -2726,6 +3248,7 @@ class InstaMigrate {
         global $wpdb;
         wp_cache_delete('insta_migrate_health_fatal', 'options');
         wp_cache_delete('notoptions', 'options');
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Migration work reads and writes the site's live tables directly; WordPress has no API for this, and cached results would be stale.
         $raw = $wpdb->get_var($wpdb->prepare(
             "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1", 'insta_migrate_health_fatal'));
         if ($raw === null) {
@@ -2737,6 +3260,7 @@ class InstaMigrate {
 
     private function health_fatal_clear() {
         global $wpdb;
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Migration work reads and writes the site's live tables directly; WordPress has no API for this, and cached results would be stale.
         $wpdb->delete($wpdb->options, ['option_name' => 'insta_migrate_health_fatal']);
         wp_cache_delete('insta_migrate_health_fatal', 'options');
         wp_cache_delete('notoptions', 'options');
@@ -2888,7 +3412,7 @@ class InstaMigrate {
                 $ok = !is_plugin_active($target);
                 foreach ($dropins_before as $d => $existed) {
                     if (!$existed && file_exists("$content/$d")) {
-                        $ok = @rename("$content/$d", "$content/$d.instamigrate-disabled-" . time()) && $ok;
+                        $ok = @self::direct_fs()->move("$content/$d", "$content/$d.instamigrate-disabled-" . time()) && $ok;
                     }
                 }
                 return $ok;
@@ -2938,26 +3462,34 @@ class InstaMigrate {
             if ($from === false || $to === false || in_array(rtrim($from_rel, '/'), ['plugins', 'themes', 'uploads', 'mu-plugins', 'languages'], true)) {
                 return new WP_Error('invalid_params', 'from must be an existing held file or folder inside wp-content.', ['status' => 400]);
             }
+            // 1.9.8: the file (or folder) being replaced is kept in the plugin's random temp folder,
+            // not beside the original where the web server could serve it as plain text. It goes
+            // with the temp folder (24 h sweep, /cleanup, deactivation).
             $aside = null;
-            if (file_exists($to)) {
-                $aside = $to . '.instamigrate-prev-' . time();
-                if (!@rename($to, $aside)) {
+            if (file_exists($to) || is_link($to)) {
+                $tmp = $this->prepare_tmp_dir();
+                $rand = self::random_hex32();
+                if (is_wp_error($tmp) || $rand === false) {
+                    return new WP_Error('move_failed', "Could not prepare the temp folder to keep the existing $rel.", ['status' => 500]);
+                }
+                $aside = $tmp . '/prev-' . $rand . '-' . basename($to);
+                if (!$this->move_path($to, $aside)) {
                     return new WP_Error('move_failed', "Could not move the existing $rel aside.", ['status' => 500]);
                 }
             }
-            if (!@rename($from, $to)) {
-                if ($aside) { @rename($aside, $to); }
+            if (!@self::direct_fs()->move($from, $to)) {
+                if ($aside) { $this->move_path($aside, $to); }
                 return new WP_Error('move_failed', "Could not move the held copy into $rel.", ['status' => 500]);
             }
             $undo = function () use ($from, $to, $aside) {
-                $ok = @rename($to, $from);
+                $ok = @self::direct_fs()->move($to, $from);
                 if ($ok && $aside) {
-                    $ok = @rename($aside, $to);
+                    $ok = $this->move_path($aside, $to);
                 }
                 return $ok;
             };
             $label = $kind;
-            $previous_kept = $aside ? substr($aside, strlen(rtrim($this->content_dir(), '/')) + 1) : null;
+            $previous_kept = $aside;
         }
 
         $after = $this->health_check($base);
@@ -2987,6 +3519,47 @@ class InstaMigrate {
             $data['previous_copy'] = $previous_kept;
         }
         return rest_ensure_response($data);
+    }
+
+    /**
+     * Move a file or folder (1.9.8). A rename first; across file systems (the temp folder can sit on
+     * another disk than wp-content) copy, then delete the original. A symlink is moved as a link.
+     */
+    private function move_path($src, $dst) {
+        if (!is_link($src) && @self::direct_fs()->move($src, $dst)) {
+            return true;
+        }
+        if (is_link($src)) {
+            $link = @readlink($src);
+            if ($link === false || !function_exists('symlink') || !@symlink($link, $dst)) {
+                return false;
+            }
+            wp_delete_file($src); // the old link; its target is untouched
+            return !is_link($src);
+        }
+        if (is_file($src)) {
+            if (!@copy($src, $dst)) {
+                return false;
+            }
+            wp_delete_file($src);
+            if (file_exists($src)) {
+                wp_delete_file($dst);
+                return false;
+            }
+            return true;
+        }
+        if (is_dir($src)) {
+            $fs = $this->init_filesystem();
+            if (!$fs || !function_exists('copy_dir') || !wp_mkdir_p($dst) || is_wp_error(copy_dir($src, $dst))) {
+                if (is_dir($dst)) {
+                    $this->rmdir_recursive($dst);
+                }
+                return false;
+            }
+            $this->rmdir_recursive($src);
+            return !file_exists($src);
+        }
+        return false;
     }
 
     // ─── Route: Disk Usage ───────────────────────────────────────
@@ -3036,7 +3609,7 @@ class InstaMigrate {
             return [];
         }
 
-        $content_rel = $this->abspath_relative(WP_CONTENT_DIR); // normally "wp-content"
+        $content_rel = $this->abspath_relative($this->content_dir()); // normally "wp-content"
         $out = [];
         foreach ($patterns as $p) {
             $out[$p] = true;
@@ -3201,6 +3774,7 @@ class InstaMigrate {
 
         $size = 0;
         try {
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Migration work reads and writes the site's live tables directly; WordPress has no API for this, and cached results would be stale.
             $rows = $wpdb->get_results('SHOW TABLE STATUS', ARRAY_A);
             if (is_array($rows)) {
                 foreach ($rows as $row) {
@@ -3270,7 +3844,7 @@ class InstaMigrate {
             // Walked first so the ABSPATH pass below skips them via the visited-set.
             $buckets = array(
                 'themes_size'  => function_exists('get_theme_root') ? get_theme_root() : '',
-                'plugins_size' => defined('WP_PLUGIN_DIR') ? WP_PLUGIN_DIR : '',
+                'plugins_size' => $this->plugins_dir(),
                 'uploads_size' => isset($upload_dir['basedir']) ? $upload_dir['basedir'] : '',
                 'fonts_size'   => isset($font_dir['basedir']) ? $font_dir['basedir'] : '',
             );
@@ -3406,6 +3980,7 @@ class InstaMigrate {
      *   fits=null   — the time budget elapsed before finishing and before any error → indeterminate
      */
     public function route_disk_probe(WP_REST_Request $request) {
+        // phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fwrite, WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Large files are read and written in small pieces; WP_Filesystem reads and writes whole files in memory.
         self::ignore_user_abort_safe();
         self::set_time_limit_safe(60);
 
@@ -3427,7 +4002,7 @@ class InstaMigrate {
         }
         $probe = $tmp . '/.disk-probe-' . $probe_name;
         // Guarantee cleanup even on a fatal or a client abort mid-write.
-        register_shutdown_function(function () use ($probe) { if (file_exists($probe)) { @unlink($probe); } });
+        register_shutdown_function(function () use ($probe) { if (file_exists($probe)) { wp_delete_file($probe); } });
 
         $disk_free = function_exists('disk_free_space') ? @disk_free_space(ABSPATH) : null;
         $budget_s  = 25;                       // stop after ~25s of writing → fits=null (indeterminate)
@@ -3442,7 +4017,7 @@ class InstaMigrate {
         // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- streaming probe write; WP_Filesystem buffers whole files in memory.
         $fp = @fopen($probe, 'wb');
         if (!$fp) {
-            @unlink($probe);
+            wp_delete_file($probe);
             return rest_ensure_response([
                 'success' => true, 'fits' => false, 'requested_bytes' => $requested,
                 'written_bytes' => 0, 'disk_free' => $disk_free, 'reason' => 'cannot_open_temp_file',
@@ -3466,7 +4041,7 @@ class InstaMigrate {
         if ($written >= $requested && $fits === null) { $fits = true; $reason = 'ok'; }
 
         if (is_resource($fp)) { @fclose($fp); }
-        @unlink($probe);
+        wp_delete_file($probe);
 
         return rest_ensure_response([
             'success'         => true,
@@ -3476,6 +4051,7 @@ class InstaMigrate {
             'disk_free'       => $disk_free,
             'reason'          => $reason,
         ]);
+        // phpcs:enable WordPress.WP.AlternativeFunctions.file_system_operations_fwrite, WordPress.WP.AlternativeFunctions.file_system_operations_fclose
     }
 
     // ─── Route: DB Import ────────────────────────────────────────
@@ -3578,6 +4154,7 @@ class InstaMigrate {
      * ['ok'=>true,'size'=>N,...] or a WP_Error.
      */
     private function fetch_url_to_temp($url, $dest, $expected_sha256 = '') {
+        // phpcs:disable WordPress.WP.AlternativeFunctions.curl_curl_init, WordPress.WP.AlternativeFunctions.curl_curl_setopt_array, WordPress.WP.AlternativeFunctions.curl_curl_exec, WordPress.WP.AlternativeFunctions.curl_curl_getinfo, WordPress.WP.AlternativeFunctions.curl_curl_error, WordPress.WP.AlternativeFunctions.curl_curl_close -- Connects only to the IP address that was checked as safe (CURLOPT_RESOLVE), so the address cannot change between the check and the download; the WordPress HTTP API cannot do this.
         $safe = $this->url_is_safe($url);
         if (is_wp_error($safe)) { return $safe; }
         $parent = dirname($dest);
@@ -3612,6 +4189,7 @@ class InstaMigrate {
             return new WP_Error('sha256_mismatch', 'Fetched file checksum mismatch', ['status' => 422]);
         }
         return ['ok' => true, 'dest' => $dest, 'size' => filesize($dest), 'http' => $http];
+        // phpcs:enable WordPress.WP.AlternativeFunctions.curl_curl_init, WordPress.WP.AlternativeFunctions.curl_curl_setopt_array, WordPress.WP.AlternativeFunctions.curl_curl_exec, WordPress.WP.AlternativeFunctions.curl_curl_getinfo, WordPress.WP.AlternativeFunctions.curl_curl_error, WordPress.WP.AlternativeFunctions.curl_curl_close
     }
 
     /**
@@ -3620,6 +4198,7 @@ class InstaMigrate {
      * orchestrator can fall back to the chunk-upload path when it can't.
      */
     public function route_files_fetch_probe(WP_REST_Request $request) {
+        // phpcs:disable WordPress.WP.AlternativeFunctions.curl_curl_init, WordPress.WP.AlternativeFunctions.curl_curl_setopt_array, WordPress.WP.AlternativeFunctions.curl_curl_exec, WordPress.WP.AlternativeFunctions.curl_curl_getinfo, WordPress.WP.AlternativeFunctions.curl_curl_error, WordPress.WP.AlternativeFunctions.curl_curl_close -- Connects only to the IP address that was checked as safe (CURLOPT_RESOLVE), so the address cannot change between the check and the request; the WordPress HTTP API cannot do this.
         $url = $request->get_param('source_url');
         if (!$url) { return new WP_Error('no_url', 'source_url is required', ['status' => 400]); }
         $safe = $this->url_is_safe($url);
@@ -3650,6 +4229,7 @@ class InstaMigrate {
             'http'      => $http,
             'error'     => $reachable ? null : ($err ?: null),
         ]);
+        // phpcs:enable WordPress.WP.AlternativeFunctions.curl_curl_init, WordPress.WP.AlternativeFunctions.curl_curl_setopt_array, WordPress.WP.AlternativeFunctions.curl_curl_exec, WordPress.WP.AlternativeFunctions.curl_curl_getinfo, WordPress.WP.AlternativeFunctions.curl_curl_error, WordPress.WP.AlternativeFunctions.curl_curl_close
     }
 
     /**
@@ -3659,7 +4239,7 @@ class InstaMigrate {
      * on hard failure). Returns ['archive_entries'=>N,'present'=>M|null,'missing'=>K|null]
      * or null if the archive can't be re-opened.
      */
-    private function verify_extracted($archive, $dest, $ext) {
+    private function verify_extracted($archive, $dest, $ext, $skip = []) {
         try {
             if ($ext === 'zip') {
                 $zip = new ZipArchive();
@@ -3667,7 +4247,8 @@ class InstaMigrate {
                 $files = [];
                 for ($i = 0; $i < $zip->numFiles; $i++) {
                     $n = $zip->getNameIndex($i);
-                    if ($n !== false && substr($n, -1) !== '/') { $files[] = $n; }
+                    // 1.9.8: entries skipped because they would leave the site are not expected.
+                    if ($n !== false && substr($n, -1) !== '/' && !isset($skip[$n])) { $files[] = $n; }
                 }
                 $zip->close();
                 $present = 0;
@@ -3689,6 +4270,7 @@ class InstaMigrate {
     }
 
     public function route_db_import(WP_REST_Request $request) {
+        // phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Migration work reads and writes the site's live tables directly; WordPress has no API for this, and cached results would be stale.
         global $wpdb;
 
         self::set_time_limit_safe(600);
@@ -3784,6 +4366,7 @@ class InstaMigrate {
         // the import would leave the site keyless — the plugin then mints a new key and every caller
         // holding the old one is locked out. Also put back if the import dies part-way (a time-limit
         // or memory fatal), which would otherwise strand the site the same way.
+        $this->record_site_url(); // 1.9.8: while home_url() is still this site's own
         $own_secrets = $this->own_secrets_snapshot();
         $import_state = new stdClass();
         $import_state->done = false;
@@ -3842,7 +4425,7 @@ class InstaMigrate {
 
             // Check if query is complete (ends with semicolon)
             if (preg_match('/;\s*$/', $trimmed)) {
-                // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Executing raw SQL statements from a trusted migration dump; these are arbitrary DDL/DML that cannot be parameterized.
+                // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- One statement of the uploaded migration dump (authenticated route). Dump statements are complete DDL/DML and cannot go through prepare().
                 $result = $wpdb->query($current_query);
                 if ($result === false && $wpdb->last_error) {
                     $errors[] = [
@@ -3898,6 +4481,7 @@ class InstaMigrate {
             'errors_count' => count($errors),
             'errors'       => array_slice($errors, 0, 20), // First 20 errors only
         ]);
+        // phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
     }
 
     // ─── Route: DB Query (read-only) ────────────────────────────
@@ -3934,7 +4518,7 @@ class InstaMigrate {
             );
         }
 
-        // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Migration diagnostics: read-only queries for table inspection / data verification; column names and table names are dynamic and cannot be parameterized via prepare().
+        // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- The caller's own read-only SQL (SELECT/SHOW/DESCRIBE only, checked above; authenticated route). A whole statement cannot go through prepare(). Migration work reads and writes the site's live tables directly; WordPress has no API for this, and cached results would be stale.
         $results = $wpdb->get_results($query, ARRAY_A);
         return rest_ensure_response([
             'success' => true,
@@ -3948,7 +4532,44 @@ class InstaMigrate {
     // where the table prefix changed but the prefixed meta/option keys were not updated.
     // Without this fix, all users lose their roles/capabilities.
 
+    /**
+     * /db/fix-prefix: byte-exact "starts with $str" test on [alias.]column. The alias and column
+     * are fixed names of that route (a, b, meta_key, option_name); the value goes through %s.
+     * Wrapped in its own parentheses so a NOT in front of it stays a NOT of the whole comparison
+     * under the HIGH_NOT_PRECEDENCE sql_mode; CAST(… AS BINARY) instead of the BINARY operator
+     * MySQL 8 deprecates.
+     */
+    private function fix_prefix_starts_with($alias, $col, $str) {
+        global $wpdb;
+        // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.UnquotedComplexPlaceholder -- Table and column names go inside backticks as %1$s: the %i placeholder needs WordPress 6.2 and this plugin supports 5.0. The names are the site's own, validated before use.
+        $ref = $alias === '' ? $wpdb->prepare('`%1$s`', $col) : $wpdb->prepare('`%1$s`.`%2$s`', $alias, $col);
+        return '(LEFT(' . $ref . $wpdb->prepare(', %d) = CAST(%s AS BINARY))', strlen($str), $str);
+    }
+
+    /**
+     * A key "to move" starts with the old prefix and — when the new prefix extends the old one —
+     * is not already on the new prefix (renaming those again doubled the prefix). In a reverse
+     * overlap (old = new . X) a key starting with old . X is left in place and reported.
+     */
+    private function fix_prefix_to_move($alias, $col, array $fp) {
+        return '(' . $this->fix_prefix_starts_with($alias, $col, $fp['old'])
+            . ($fp['new_starts_with_old'] ? ' AND NOT ' . $this->fix_prefix_starts_with($alias, $col, $fp['new']) : '')
+            . ($fp['old_extra'] !== '' ? ' AND NOT ' . $this->fix_prefix_starts_with($alias, $col, $fp['old_extra']) : '') . ')';
+    }
+
+    /**
+     * A key "already new" starts with the new prefix and — when the old prefix extends the new
+     * one — is not itself an old-prefix key.
+     */
+    private function fix_prefix_is_new($alias, $col, array $fp) {
+        return '(' . $this->fix_prefix_starts_with($alias, $col, $fp['new'])
+            . ($fp['old_starts_with_new'] ? ' AND NOT ' . $this->fix_prefix_starts_with($alias, $col, $fp['old']) : '') . ')';
+    }
+
     public function route_db_fix_prefix(WP_REST_Request $request) {
+        // phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Migration work reads and writes the site's live tables directly; WordPress has no API for this, and cached results would be stale.
+        // phpcs:disable WordPress.DB.PreparedSQLPlaceholders.UnquotedComplexPlaceholder -- Table and column names go inside backticks as %1$s: the %i placeholder needs WordPress 6.2 and this plugin supports 5.0. The names are the site's own, validated before use.
+        // phpcs:disable PluginCheck.Security.DirectDB.UnescapedDBParameter -- The added SQL pieces come from this class's helpers, each built with $wpdb->prepare().
         global $wpdb;
 
         $old_prefix = $request->get_param('old_prefix');
@@ -4026,42 +4647,24 @@ class InstaMigrate {
         // Every key comparison is byte-exact. meta_key and option_name use case-insensitive
         // collations, so a plain LIKE/= would treat `CAxx_` and `caxx_` as the same prefix: each row
         // would "clash" with itself and be backed up, leaving no live roles. LIKE stays only to let
-        // MySQL narrow by index; the BINARY test decides.
-        // Each test is wrapped in its own parentheses so a NOT in front of it stays a NOT of the
-        // whole comparison under the HIGH_NOT_PRECEDENCE sql_mode, and CAST(… AS BINARY) is used
-        // instead of the BINARY operator MySQL 8 deprecates.
-        $starts_with = function ($col, $str) use ($wpdb) {
-            return $wpdb->prepare("(LEFT({$col}, %d) = CAST(%s AS BINARY))", strlen($str), $str);
-        };
-        $starts_old = function ($col) use ($starts_with, $old_prefix) {
-            return $starts_with($col, $old_prefix);
-        };
-        $starts_new = function ($col) use ($starts_with, $new_prefix) {
-            return $starts_with($col, $new_prefix);
-        };
+        // MySQL narrow by index; the BINARY test decides (fix_prefix_starts_with()).
         // When the old prefix extends the new one (old = new . X), a key starting with old . X would
         // still carry the old prefix after the move; it is left in place and reported, so a retry can
         // never shuffle values between keys.
         $old_extra = $old_starts_with_new ? $old_prefix . substr($old_prefix, $new_len) : '';
-        // A key "to move" starts with the old prefix and — when the new prefix extends the old one —
-        // is not already on the new prefix (renaming those again doubled the prefix).
-        $to_move = function ($col) use ($starts_old, $starts_new, $starts_with, $new_starts_with_old, $old_extra) {
-            return '(' . $starts_old($col)
-                . ($new_starts_with_old ? ' AND NOT ' . $starts_new($col) : '')
-                . ($old_extra !== '' ? ' AND NOT ' . $starts_with($col, $old_extra) : '') . ')';
-        };
-        // A key "already new" starts with the new prefix and — when the old prefix extends the new
-        // one — is not itself an old-prefix key.
-        $is_new = function ($col) use ($starts_old, $starts_new, $old_starts_with_new) {
-            return '(' . $starts_new($col) . ($old_starts_with_new ? ' AND NOT ' . $starts_old($col) : '') . ')';
-        };
+        // What the key tests (fix_prefix_starts_with / _to_move / _is_new) need to know.
+        $fp = [
+            'old'                 => $old_prefix,
+            'new'                 => $new_prefix,
+            'new_starts_with_old' => $new_starts_with_old,
+            'old_starts_with_new' => $old_starts_with_new,
+            'old_extra'           => $old_extra,
+        ];
 
         // 1. usermeta — set-based (1.9.3): one UPDATE per umeta_id range, joined against the same
         //    table. No rows are read into PHP, so it scales to large sites and low memory limits.
-        $bounds = $wpdb->get_row($wpdb->prepare(
-            "SELECT MIN(`umeta_id`) AS lo, MAX(`umeta_id`) AS hi FROM `{$usermeta_table}` WHERE `meta_key` LIKE %s",
-            $old_prefix_like . '%'
-        ), ARRAY_A);
+        $bounds = $wpdb->get_row($wpdb->prepare('SELECT MIN(`umeta_id`) AS lo, MAX(`umeta_id`) AS hi FROM `%1$s`', $usermeta_table)
+            . $wpdb->prepare(' WHERE `meta_key` LIKE %s', $old_prefix_like . '%'), ARRAY_A);
         $usermeta_errors = [];
         if ($wpdb->last_error) {
             $usermeta_errors[] = $wpdb->last_error;
@@ -4069,10 +4672,10 @@ class InstaMigrate {
         // The joined copy must be read through an index that starts with user_id. Right after an
         // import the table has no statistics yet, and MySQL then scans the whole table once per
         // row (quadratic: minutes on 300k rows). Core's usermeta always has the `user_id` index.
-        $b_hint = '';
-        foreach ((array) $wpdb->get_results("SHOW INDEX FROM `{$usermeta_table}`", ARRAY_A) as $ix) {
+        $b_index = '';
+        foreach ((array) $wpdb->get_results($wpdb->prepare('SHOW INDEX FROM `%1$s`', $usermeta_table), ARRAY_A) as $ix) {
             if ((int) $ix['Seq_in_index'] === 1 && $ix['Column_name'] === 'user_id' && preg_match('/^[A-Za-z0-9_]+$/', $ix['Key_name'])) {
-                $b_hint = ' FORCE INDEX (`' . $ix['Key_name'] . '`)';
+                $b_index = $ix['Key_name'];
                 break;
             }
         }
@@ -4080,23 +4683,22 @@ class InstaMigrate {
         $usermeta_replaced = 0;
         if ($bounds && $bounds['lo'] !== null) {
             // 1a. Back up new-prefix rows whose user also holds the same key on the old prefix.
-            $nb = $wpdb->get_row($wpdb->prepare(
-                "SELECT MIN(`umeta_id`) AS lo, MAX(`umeta_id`) AS hi FROM `{$usermeta_table}` WHERE `meta_key` LIKE %s",
-                $new_prefix_like . '%'
-            ), ARRAY_A);
+            $nb = $wpdb->get_row($wpdb->prepare('SELECT MIN(`umeta_id`) AS lo, MAX(`umeta_id`) AS hi FROM `%1$s`', $usermeta_table)
+                . $wpdb->prepare(' WHERE `meta_key` LIKE %s', $new_prefix_like . '%'), ARRAY_A);
             if ($wpdb->last_error) {
                 $usermeta_errors[] = $wpdb->last_error;
             }
             if ($nb && $nb['lo'] !== null) {
                 for ($lo = (int) $nb['lo']; $lo <= (int) $nb['hi']; $lo += 100000) {
-                    $n = $wpdb->query($wpdb->prepare(
-                        "UPDATE `{$usermeta_table}` b FORCE INDEX (PRIMARY) JOIN `{$usermeta_table}` a{$b_hint}
+                    $n = $wpdb->query($wpdb->prepare('UPDATE `%1$s` b FORCE INDEX (PRIMARY) JOIN `%2$s` a', $usermeta_table, $usermeta_table)
+                        . $this->sql_force_index($b_index) . $wpdb->prepare(
+                        "
                             ON a.`user_id` = b.`user_id` AND a.`umeta_id` <> b.`umeta_id`
                            AND a.`meta_key` = CAST(CONCAT(%s, SUBSTRING(b.`meta_key`, %d)) AS BINARY)
                          SET b.`meta_key` = CONCAT(b.`meta_key`, %s)
                          WHERE b.`umeta_id` BETWEEN %d AND %d AND b.`meta_key` LIKE %s",
                         $old_prefix, $new_len + 1, $backup_suffix, $lo, $lo + 99999, $new_prefix_like . '%'
-                    ) . ' AND ' . $is_new('b.`meta_key`') . ' AND ' . $to_move('a.`meta_key`'));
+                    ) . ' AND ' . $this->fix_prefix_is_new('b', 'meta_key', $fp) . ' AND ' . $this->fix_prefix_to_move('a', 'meta_key', $fp));
                     if ($n === false) {
                         $usermeta_errors[] = $wpdb->last_error;
                         continue;
@@ -4108,16 +4710,17 @@ class InstaMigrate {
             // 1b. Move old-prefix keys to the new prefix, except where the user still holds the new
             //     key (only possible when 1a could not run).
             for ($lo = (int) $bounds['lo']; $lo <= (int) $bounds['hi']; $lo += 100000) {
-                $n = $wpdb->query($wpdb->prepare(
-                    // FORCE INDEX (PRIMARY): read `a` by umeta_id range, never through the meta_key
-                    // index this statement rewrites (that plan took minutes on 300k rows).
-                    "UPDATE `{$usermeta_table}` a FORCE INDEX (PRIMARY) LEFT JOIN `{$usermeta_table}` b{$b_hint}
+                // FORCE INDEX (PRIMARY): read `a` by umeta_id range, never through the meta_key
+                // index this statement rewrites (that plan took minutes on 300k rows).
+                $n = $wpdb->query($wpdb->prepare('UPDATE `%1$s` a FORCE INDEX (PRIMARY) LEFT JOIN `%2$s` b', $usermeta_table, $usermeta_table)
+                    . $this->sql_force_index($b_index) . $wpdb->prepare(
+                    "
                         ON b.`user_id` = a.`user_id` AND b.`umeta_id` <> a.`umeta_id`
                        AND b.`meta_key` = CAST(CONCAT(%s, SUBSTRING(a.`meta_key`, %d)) AS BINARY)
                      SET a.`meta_key` = CONCAT(%s, SUBSTRING(a.`meta_key`, %d))
                      WHERE a.`umeta_id` BETWEEN %d AND %d AND a.`meta_key` LIKE %s",
                     $new_prefix, $old_len + 1, $new_prefix, $old_len + 1, $lo, $lo + 99999, $old_prefix_like . '%'
-                ) . ' AND ' . $to_move('a.`meta_key`') . ' AND b.`umeta_id` IS NULL');
+                ) . ' AND ' . $this->fix_prefix_to_move('a', 'meta_key', $fp) . ' AND b.`umeta_id` IS NULL');
                 if ($n === false) {
                     $usermeta_errors[] = $wpdb->last_error;
                     continue;
@@ -4126,13 +4729,14 @@ class InstaMigrate {
             }
         }
         // Rows still to move whose user already holds the new key: left in place, not overwritten.
-        $usermeta_skipped = (int) $wpdb->get_var($wpdb->prepare(
-            "SELECT COUNT(*) FROM `{$usermeta_table}` a JOIN `{$usermeta_table}` b{$b_hint}
+        $usermeta_skipped = (int) $wpdb->get_var($wpdb->prepare('SELECT COUNT(*) FROM `%1$s` a JOIN `%2$s` b', $usermeta_table, $usermeta_table)
+            . $this->sql_force_index($b_index) . $wpdb->prepare(
+            "
                 ON b.`user_id` = a.`user_id` AND b.`umeta_id` <> a.`umeta_id`
                AND b.`meta_key` = CAST(CONCAT(%s, SUBSTRING(a.`meta_key`, %d)) AS BINARY)
              WHERE a.`meta_key` LIKE %s",
             $new_prefix, $old_len + 1, $old_prefix_like . '%'
-        ) . ' AND ' . $to_move('a.`meta_key`'));
+        ) . ' AND ' . $this->fix_prefix_to_move('a', 'meta_key', $fp));
         if ($wpdb->last_error) {
             $usermeta_errors[] = $wpdb->last_error;
         }
@@ -4156,14 +4760,14 @@ class InstaMigrate {
         }
         // The plain `=` lets MySQL use the option_name index; the CAST makes the match byte-exact.
         $has_option = function ($table, $name) use ($wpdb, &$options_errors) {
-            $n = $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM `{$table}` WHERE `option_name` = %s AND `option_name` = CAST(%s AS BINARY)", $name, $name));
+            $n = $wpdb->get_var($wpdb->prepare('SELECT COUNT(*) FROM `%1$s`', $table) . $wpdb->prepare(' WHERE `option_name` = %s AND `option_name` = CAST(%s AS BINARY)', $name, $name));
             if ($wpdb->last_error) {
                 $options_errors[] = $wpdb->last_error;
             }
             return (bool) $n;
         };
         $rename_option = function ($table, $from, $to) use ($wpdb) {
-            return $wpdb->query($wpdb->prepare("UPDATE `{$table}` SET `option_name` = %s WHERE `option_name` = %s AND `option_name` = CAST(%s AS BINARY)", $to, $from, $from));
+            return $wpdb->query($wpdb->prepare('UPDATE `%1$s`', $table) . $wpdb->prepare(' SET `option_name` = %s WHERE `option_name` = %s AND `option_name` = CAST(%s AS BINARY)', $to, $from, $from));
         };
         $options_updated = 0;
         $options_skipped = 0;
@@ -4221,17 +4825,16 @@ class InstaMigrate {
         //    prefix are fixed names, left as they are by design.
         // Counts every old-prefix key still in place, including the old . X keys deliberately left
         // in a reverse overlap, so nothing stays on the old prefix unreported.
-        $remaining_usermeta = (int) $wpdb->get_var($wpdb->prepare(
-            "SELECT COUNT(*) FROM `{$usermeta_table}` WHERE `meta_key` LIKE %s",
-            $old_prefix_like . '%'
-        ) . ' AND (' . $starts_old('`meta_key`') . ($new_starts_with_old ? ' AND NOT ' . $starts_new('`meta_key`') : '') . ')');
+        $remaining_usermeta = (int) $wpdb->get_var($wpdb->prepare('SELECT COUNT(*) FROM `%1$s`', $usermeta_table)
+            . $wpdb->prepare(' WHERE `meta_key` LIKE %s', $old_prefix_like . '%')
+            . ' AND (' . $this->fix_prefix_starts_with('', 'meta_key', $old_prefix)
+            . ($new_starts_with_old ? ' AND NOT ' . $this->fix_prefix_starts_with('', 'meta_key', $new_prefix) : '') . ')');
         if ($wpdb->last_error) {
             $usermeta_errors[] = $wpdb->last_error;
         }
-        $other_old_options = (int) $wpdb->get_var($wpdb->prepare(
-            "SELECT COUNT(*) FROM `{$options_table}` WHERE `option_name` LIKE %s AND NOT (`option_name` = CAST(%s AS BINARY))",
-            $old_prefix_like . '%', $old_prefix . 'user_roles'
-        ) . ' AND ' . $to_move('`option_name`'));
+        $other_old_options = (int) $wpdb->get_var($wpdb->prepare('SELECT COUNT(*) FROM `%1$s`', $options_table)
+            . $wpdb->prepare(' WHERE `option_name` LIKE %s AND NOT (`option_name` = CAST(%s AS BINARY))', $old_prefix_like . '%', $old_prefix . 'user_roles')
+            . ' AND ' . $this->fix_prefix_to_move('', 'option_name', $fp));
         if ($wpdb->last_error) {
             $options_errors[] = $wpdb->last_error;
         }
@@ -4261,6 +4864,7 @@ class InstaMigrate {
         }
 
         return rest_ensure_response($results);
+        // phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQLPlaceholders.UnquotedComplexPlaceholder, PluginCheck.Security.DirectDB.UnescapedDBParameter
     }
 
     // ─── Route: File Upload ──────────────────────────────────────
@@ -4301,7 +4905,7 @@ class InstaMigrate {
         }
         $real_parent = realpath($parent);
         $real_uploads = realpath($uploads_basedir);
-        if ($real_parent === false || $real_uploads === false || strpos($real_parent, $real_uploads) !== 0) {
+        if ($real_parent === false || $real_uploads === false || !self::path_within($real_parent, $real_uploads)) {
             return new WP_Error('invalid_path', 'Upload destination must be within the uploads directory.', ['status' => 400]);
         }
         // 1.9.4 (F2): a destination inside the plugin temp folder (chunk uploads, archives) gets the
@@ -4397,7 +5001,7 @@ class InstaMigrate {
         $probe_real = realpath($probe);
         $inside = false;
         foreach ($allowed_roots as $root) {
-            if ($probe_real !== false && strpos($probe_real, $root) === 0) { $inside = true; break; }
+            if ($probe_real !== false && self::path_within($probe_real, $root)) { $inside = true; break; }
         }
         if (!$inside) {
             return new WP_Error(
@@ -4439,15 +5043,19 @@ class InstaMigrate {
         // incomplete zip extract is an error, never a success. Tar verifies inside
         // extract_tar_verified(). `verify` is still accepted and now has no effect.
         if ($vext === 'zip' && !is_wp_error($result)) {
-            $v = $this->verify_extracted($archive_path, $dest_dir, 'zip');
+            $zdata = $result->get_data();
+            $zskip = !empty($zdata['skipped_outside_all']) ? array_fill_keys($zdata['skipped_outside_all'], true) : [];
+            unset($zdata['skipped_outside_all']);
+            $result->set_data($zdata);
+            $v = $this->verify_extracted($archive_path, $dest_dir, 'zip', $zskip);
             $repaired = 0;
             if ($v && $v['missing'] > 0) {
                 // Repair: ZipArchive::extractTo() on some PHP builds drops a LEADING non-ASCII
                 // character from a file name ("ünïcødé.webp" lands as "nïcødé.webp"; seen on
                 // PHP 5.6/7.4 with libzip 1.7). getStream() still reads the entry by its true name,
                 // so write those entries ourselves, then verify again.
-                $repaired = $this->zip_repair($archive_path, $dest_dir);
-                $v = $this->verify_extracted($archive_path, $dest_dir, 'zip');
+                $repaired = $this->zip_repair($archive_path, $dest_dir, $zskip);
+                $v = $this->verify_extracted($archive_path, $dest_dir, 'zip', $zskip);
             }
             if (!$v) {
                 $data = $result->get_data();
@@ -4513,13 +5121,99 @@ class InstaMigrate {
     //   4. REPAIR     — anything missing is written by tar_scan('extract', only those paths).
     //   5. VERIFY     — still missing => HTTP 422 extract_incomplete with the paths. Never success.
 
-    /** Guarded chmod/touch: on PHP 8 a function in disable_functions is a fatal `@` cannot stop. */
-    private static function chmod_safe($path, $mode) {
-        if (function_exists('chmod')) { @chmod($path, $mode); }
+    /**
+     * Real paths an extraction may write into (1.9.8): the destination and this site's own folders
+     * (the install, wp-content, plugins, mu-plugins, uploads, themes). The site folders are listed
+     * because some hosts keep, for example, wp-content/plugins as a symlink to a shared folder; a
+     * write that resolves there is still a write into this site.
+     */
+    private function extract_roots($dest) {
+        $uploads = wp_upload_dir();
+        $candidates = [
+            $dest,
+            ABSPATH,
+            $this->content_dir(),
+            $this->plugins_dir(),
+            defined('WPMU_PLUGIN_DIR') ? WPMU_PLUGIN_DIR : '',
+            isset($uploads['basedir']) ? $uploads['basedir'] : '',
+            function_exists('get_theme_root') ? get_theme_root() : '',
+        ];
+        $roots = [];
+        foreach ($candidates as $c) {
+            $real = $c ? realpath($c) : false;
+            if ($real !== false) {
+                $roots[] = rtrim($real, '/\\');
+            }
+        }
+        return array_values(array_unique($roots));
     }
 
-    private static function touch_safe($path, $mtime) {
-        if (function_exists('touch')) { @touch($path, $mtime); }
+    /**
+     * True when writing $target cannot leave the site through a symlink already on disk (1.9.8):
+     * $target itself is not a symlink, and the deepest folder of it that exists resolves inside one
+     * of $roots (extract_roots()). Results are cached per folder in $cache.
+     */
+    private function extract_target_safe($target, array $roots, array &$cache) {
+        if (is_link($target)) {
+            return false;
+        }
+        $dir = dirname($target);
+        if (array_key_exists($dir, $cache)) {
+            return $cache[$dir];
+        }
+        $probe = $dir;
+        $hops  = 0;
+        while (!file_exists($probe) && $hops < 512) {
+            if (is_link($probe)) { // a broken link on the way
+                $cache[$dir] = false;
+                return false;
+            }
+            $parent = dirname($probe);
+            if ($parent === $probe) {
+                break;
+            }
+            $probe = $parent;
+            $hops++;
+        }
+        $real = realpath($probe);
+        $ok   = false;
+        if ($real !== false) {
+            foreach ($roots as $root) {
+                if (self::path_within($real, $root)) {
+                    $ok = true;
+                    break;
+                }
+            }
+        }
+        $cache[$dir] = $ok;
+        return $ok;
+    }
+
+    /**
+     * WordPress's direct file-system class (1.9.8), for moves, permissions and file times. Always
+     * the direct method: this plugin writes its files with PHP on every host, so an FTP method set
+     * for the site's updates does not apply to these files.
+     */
+    private static function direct_fs() {
+        static $fs = null;
+        if ($fs === null) {
+            require_once ABSPATH . 'wp-admin/includes/class-wp-filesystem-base.php';
+            require_once ABSPATH . 'wp-admin/includes/class-wp-filesystem-direct.php';
+            $fs = new WP_Filesystem_Direct(null);
+        }
+        return $fs;
+    }
+
+    /**
+     * Guarded chmod/touch: on PHP 8 a function in disable_functions is a fatal `@` cannot stop.
+     * touch_safe() with no time (0) sets the current time.
+     */
+    private static function chmod_safe($path, $mode) {
+        if (function_exists('chmod')) { @self::direct_fs()->chmod($path, $mode); }
+    }
+
+    private static function touch_safe($path, $mtime = 0) {
+        if (function_exists('touch')) { @self::direct_fs()->touch($path, $mtime); }
     }
 
     /**
@@ -4528,6 +5222,7 @@ class InstaMigrate {
      * expose gzopen64().
      */
     private function tar_open_read($path) {
+        // phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.WP.AlternativeFunctions.file_system_operations_fread, WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Large files are read and written in small pieces; WP_Filesystem reads and writes whole files in memory.
         $h = @fopen($path, 'rb');
         if (!$h) {
             return [false, false];
@@ -4546,6 +5241,7 @@ class InstaMigrate {
             throw new RuntimeException('zlib_unavailable: this PHP cannot read .gz archives');
         }
         return $h ? [$h, true] : [false, true];
+        // phpcs:enable WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.WP.AlternativeFunctions.file_system_operations_fread, WordPress.WP.AlternativeFunctions.file_system_operations_fclose
     }
 
     /** True when a path component would mean something other than a file name on this server. */
@@ -4586,6 +5282,7 @@ class InstaMigrate {
      * RuntimeException('corrupt: …') on a truncated or malformed archive.
      */
     private function tar_scan($archive, $mode, $dest = '', $only = null) {
+        // phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fread, WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.WP.AlternativeFunctions.file_system_operations_fclose, WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- Large files are read and written in small pieces; WP_Filesystem reads and writes whole files in memory.
         list($h, $gz) = $this->tar_open_read($archive);
         if (!$h) {
             throw new RuntimeException('corrupt: cannot open archive');
@@ -4642,7 +5339,11 @@ class InstaMigrate {
 
         $dest  = rtrim((string) $dest, '/');
         $out   = ['files' => [], 'hardlinks' => [], 'dirs' => 0, 'skipped' => [], 'unsafe' => [],
-                  'pax_names' => 0, 'bytes' => 0, 'written' => 0, 'failed' => []];
+                  'pax_names' => 0, 'bytes' => 0, 'written' => 0, 'failed' => [],
+                  'dir_paths' => [], 'outside' => []];
+        // 1.9.8: every write is checked against the site's real folders (extract_target_safe()).
+        $roots      = ($mode === 'extract') ? $this->extract_roots($dest) : [];
+        $safe_cache = [];
         $fmode = defined('FS_CHMOD_FILE') ? FS_CHMOD_FILE : 0644;
         $long_name = null;
         $long_link = null;
@@ -4767,9 +5468,12 @@ class InstaMigrate {
 
                 if ($type === '5') {
                     $out['dirs']++;
+                    $out['dir_paths'][] = $rel;
                     if ($mode === 'extract' && $only === null) {
                         $target = $dest . '/' . $rel;
-                        if (!is_dir($target) && !wp_mkdir_p($target)) {
+                        if (!$this->extract_target_safe($target, $roots, $safe_cache)) {
+                            $out['outside'][] = $rel . '/';
+                        } elseif (!is_dir($target) && !wp_mkdir_p($target)) {
                             $out['failed'][] = $rel . '/';
                         }
                     }
@@ -4789,7 +5493,9 @@ class InstaMigrate {
                     if ($mode === 'extract' && ($only === null || isset($only[$rel]))) {
                         $src = $dest . '/' . $t;
                         $target = $dest . '/' . $rel;
-                        if (is_file($src) && (is_dir(dirname($target)) || wp_mkdir_p(dirname($target))) && @copy($src, $target)) {
+                        if (!$this->extract_target_safe($target, $roots, $safe_cache) || !$this->extract_target_safe($src, $roots, $safe_cache)) {
+                            $out['outside'][] = $rel;
+                        } elseif (is_file($src) && (is_dir(dirname($target)) || wp_mkdir_p(dirname($target))) && @copy($src, $target)) {
                             $out['written']++;
                         } else {
                             $out['failed'][] = $rel;
@@ -4812,6 +5518,11 @@ class InstaMigrate {
                     continue;
                 }
                 $target = $dest . '/' . $rel;
+                if (!$this->extract_target_safe($target, $roots, $safe_cache)) {
+                    $out['outside'][] = $rel;
+                    $skip($size + $pad);
+                    continue;
+                }
                 $dir = dirname($target);
                 $fh  = (is_dir($dir) || wp_mkdir_p($dir)) ? @fopen($target, 'wb') : false;
                 $left = $size;
@@ -4848,6 +5559,7 @@ class InstaMigrate {
             }
         }
         return $out;
+        // phpcs:enable WordPress.WP.AlternativeFunctions.file_system_operations_fread, WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.WP.AlternativeFunctions.file_system_operations_fclose, WordPress.WP.AlternativeFunctions.file_system_operations_fwrite
     }
 
     /** Bytes left under memory_limit, or null when there is no limit. */
@@ -4943,10 +5655,36 @@ class InstaMigrate {
                 ['status' => 422, 'dest' => $dest]);
         }
 
+        // 1.9.8: entries that would be written through a symlink leading out of the site are skipped
+        // and reported; the rest of the archive is extracted. They are left out of the verification.
+        $roots      = $this->extract_roots($dest);
+        $safe_cache = [];
+        $outside    = [];
+        foreach ($scan['dir_paths'] as $rel) {
+            if (!$this->extract_target_safe($dest . '/' . $rel, $roots, $safe_cache)) {
+                $outside[$rel . '/'] = true;
+            }
+        }
+        foreach ($scan['files'] as $rel => $size) {
+            if (!$this->extract_target_safe($dest . '/' . $rel, $roots, $safe_cache)) {
+                $outside[$rel] = true;
+                unset($scan['files'][$rel]);
+            }
+        }
+        foreach ($scan['hardlinks'] as $rel => $t) {
+            if (!$this->extract_target_safe($dest . '/' . $rel, $roots, $safe_cache) || !$this->extract_target_safe($dest . '/' . $t, $roots, $safe_cache)) {
+                $outside[$rel] = true;
+                unset($scan['hardlinks'][$rel]);
+            }
+        }
+
         // 2. EXTRACT — PharData exactly as before when it can do the job; otherwise the reader.
         $method = 'phar';
         $phar_note = null;
-        if ($scan['pax_names'] > 0) {
+        if (!empty($outside)) {
+            // PharData cannot be told to leave entries out reliably; the reader checks every write.
+            $phar_note = 'skipped: some entries would be written outside the site through a symlink';
+        } elseif ($scan['pax_names'] > 0) {
             $phar_note = 'skipped: archive uses PAX long names, which PharData mis-extracts';
         } elseif (!empty($scan['skipped']) || !empty($scan['hardlinks'])) {
             // PharData would create symlinks (e.g. one pointing at /etc/passwd) inside the webroot,
@@ -4976,6 +5714,9 @@ class InstaMigrate {
                 $method = 'stream';
                 $x = $this->tar_scan($archive, 'extract', $dest);
                 $failed = $x['failed'];
+                foreach ($x['outside'] as $rel) {
+                    $outside[$rel] = true;
+                }
             }
 
             // 3 + 4. VERIFY, and REPAIR whatever is missing.
@@ -4983,6 +5724,9 @@ class InstaMigrate {
             if (!empty($missing)) {
                 $x = $this->tar_scan($archive, 'extract', $dest, array_fill_keys($missing, true));
                 $failed = array_merge($failed, $x['failed']);
+                foreach ($x['outside'] as $rel) {
+                    $outside[$rel] = true;
+                }
                 $repaired = $x['written'];
                 if ($method === 'phar') {
                     $method = 'phar+repair';
@@ -5013,6 +5757,10 @@ class InstaMigrate {
         if (!empty($scan['skipped'])) {
             $data['skipped_links'] = array_slice($scan['skipped'], 0, 100);
         }
+        if (!empty($outside)) {
+            $data['skipped_outside']       = array_slice(array_keys($outside), 0, 100);
+            $data['skipped_outside_count'] = count($outside);
+        }
         if ($phar_note !== null) {
             $data['phar_note'] = $phar_note;
         }
@@ -5034,7 +5782,8 @@ class InstaMigrate {
     }
 
     /** Write every zip entry that is missing under $dest, by its true name. Returns the count written. */
-    private function zip_repair($archive, $dest) {
+    private function zip_repair($archive, $dest, $skip = []) {
+        // phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Large files are read and written in small pieces; WP_Filesystem reads and writes whole files in memory.
         $zip = new ZipArchive();
         if ($zip->open($archive) !== true) {
             return 0;
@@ -5042,9 +5791,11 @@ class InstaMigrate {
         $dest  = rtrim($dest, '/');
         $fmode = defined('FS_CHMOD_FILE') ? FS_CHMOD_FILE : 0644;
         $written = 0;
+        $roots      = $this->extract_roots($dest);
+        $safe_cache = [];
         for ($i = 0; $i < $zip->numFiles; $i++) {
             $name = $zip->getNameIndex($i);
-            if ($name === false || substr($name, -1) === '/') {
+            if ($name === false || substr($name, -1) === '/' || isset($skip[$name])) {
                 continue;
             }
             $rel = ltrim(str_replace('\\', '/', $name), '/');
@@ -5052,7 +5803,7 @@ class InstaMigrate {
                 continue; // never write outside the destination
             }
             $target = $dest . '/' . $rel;
-            if (file_exists($target)) {
+            if (file_exists($target) || !$this->extract_target_safe($target, $roots, $safe_cache)) {
                 continue;
             }
             $in = $zip->getStream($name);
@@ -5074,6 +5825,7 @@ class InstaMigrate {
         }
         $zip->close();
         return $written;
+        // phpcs:enable WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.WP.AlternativeFunctions.file_system_operations_fclose
     }
 
     private function extract_zip($archive, $dest) {
@@ -5082,9 +5834,32 @@ class InstaMigrate {
         }
         $zip = new ZipArchive();
         if ($zip->open($archive) === true) {
+            // 1.9.8: entries that would be written through a symlink leading out of the site are
+            // left out of extractTo() and reported; the rest is extracted.
+            $roots      = $this->extract_roots($dest);
+            $safe_cache = [];
+            $keep       = [];
+            $outside    = [];
+            $base       = rtrim($dest, '/');
+            for ($i = 0; $i < $zip->numFiles; $i++) {
+                $name = $zip->getNameIndex($i);
+                if ($name === false) {
+                    continue;
+                }
+                $rel = trim(str_replace('\\', '/', $name), '/');
+                if ($rel !== '' && !$this->extract_target_safe($base . '/' . $rel, $roots, $safe_cache)) {
+                    $outside[] = $name;
+                } else {
+                    $keep[] = $name;
+                }
+            }
             // extractTo() returns false when it stops part-way (disk full, permissions, a PHP
             // limit). Before 1.9.1 that result was ignored and the route answered success.
-            $ok    = $zip->extractTo($dest);
+            if (empty($outside)) {
+                $ok = $zip->extractTo($dest);
+            } else {
+                $ok = empty($keep) ? true : $zip->extractTo($dest, $keep);
+            }
             $count = $zip->numFiles;
             $zip->close();
             if (!$ok) {
@@ -5095,7 +5870,11 @@ class InstaMigrate {
                 'method'  => 'ziparchive',
                 'files'   => $count,
                 'dest'    => $dest,
-            ]);
+            ] + (empty($outside) ? [] : [
+                'skipped_outside'       => array_slice($outside, 0, 100),
+                'skipped_outside_count' => count($outside),
+                'skipped_outside_all'   => $outside, // removed by the route before answering
+            ]));
         }
 
         return new WP_Error('extract_failed', 'Failed to open zip archive', ['status' => 500]);
@@ -5133,13 +5912,13 @@ class InstaMigrate {
         // The only behaviour that changes is the one worth changing: a path pointing OUTSIDE
         // wp-content is refused.
         if (strpos($path, '/') !== 0 && !preg_match('#^[A-Za-z]:[\\\\/]#', $path)) {
-            $path = rtrim(WP_CONTENT_DIR, '/') . '/' . ltrim($path, '/');
+            $path = rtrim($this->content_dir(), '/') . '/' . ltrim($path, '/');
         }
 
         // realpath() on the target itself always fails — it does not exist yet — so walk up to the
         // nearest ANCESTOR that does exist and check that instead. The loop is bounded because
         // dirname() reaches a fixed point ("/" or ".") which always exists.
-        $content_real = realpath(WP_CONTENT_DIR);
+        $content_real = realpath($this->content_dir());
         $probe        = $path;
         $hops         = 0;
         while (!file_exists($probe) && $hops < 64) {
@@ -5149,7 +5928,7 @@ class InstaMigrate {
             $hops++;
         }
         $real_probe = realpath($probe);
-        if ($content_real === false || $real_probe === false || strpos($real_probe, $content_real) !== 0) {
+        if ($content_real === false || $real_probe === false || !self::path_within($real_probe, $content_real)) {
             return new WP_Error(
                 'invalid_path',
                 'Directory must be within wp-content.',
@@ -5188,6 +5967,9 @@ class InstaMigrate {
     private $sr_token_prefix = "\x02IMEG\x03";
 
     public function route_search_replace(WP_REST_Request $request) {
+        // phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Migration work reads and writes the site's live tables directly; WordPress has no API for this, and cached results would be stale.
+        // phpcs:disable WordPress.DB.PreparedSQLPlaceholders.UnquotedComplexPlaceholder -- Table and column names go inside backticks as %1$s: the %i placeholder needs WordPress 6.2 and this plugin supports 5.0. The names are the site's own, validated before use.
+        // phpcs:disable PluginCheck.Security.DirectDB.UnescapedDBParameter -- The added SQL pieces come from this class's helpers, each built with $wpdb->prepare().
         global $wpdb;
 
         self::set_time_limit_safe(600);
@@ -5238,7 +6020,7 @@ class InstaMigrate {
         foreach ($tables as $table) {
             // Table name comes from SHOW TABLES (trusted DB metadata).
             $safe_table_name = preg_replace('/[^a-zA-Z0-9_]/', '', $table);
-            $columns = $wpdb->get_results("DESCRIBE `$safe_table_name`", ARRAY_A);
+            $columns = $wpdb->get_results($wpdb->prepare('DESCRIBE `%1$s`', $safe_table_name), ARRAY_A);
             if (!$columns) continue;
 
             // Resolve the FULL primary key — every column DESCRIBE marks PRI, not just the last
@@ -5291,13 +6073,13 @@ class InstaMigrate {
                 if (!in_array($safe_col, $select_cols, true)) {
                     $select_cols[] = $safe_col;
                 }
-                $select_list = '`' . implode('`, `', $select_cols) . '`';
+                $other_cols = $select_cols;
+                $first_col  = array_shift($other_cols);
 
                 $rows = $wpdb->get_results(
-                    $wpdb->prepare(
-                        "SELECT {$select_list} FROM `{$safe_table}` WHERE `{$safe_col}` LIKE %s",
-                        '%' . $wpdb->esc_like($search) . '%'
-                    ),
+                    $wpdb->prepare('SELECT `%1$s`', $first_col) . $this->sql_more_identifiers($other_cols)
+                        . $wpdb->prepare(' FROM `%1$s` WHERE `%2$s`', $safe_table, $safe_col)
+                        . $wpdb->prepare(' LIKE %s', '%' . $wpdb->esc_like($search) . '%'),
                     ARRAY_A
                 );
 
@@ -5374,6 +6156,7 @@ class InstaMigrate {
             'emails_protected' => $this->sr_emails_protected,
             'guard_bailouts'   => $this->sr_guard_bailouts,
         ]);
+        // phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQLPlaceholders.UnquotedComplexPlaceholder, PluginCheck.Security.DirectDB.UnescapedDBParameter
     }
 
     /**
@@ -5690,6 +6473,11 @@ class InstaMigrate {
     // ─── Route: DB Export ───────────────────────────────────────
 
     public function route_db_export(WP_REST_Request $request) {
+        // phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Migration work reads and writes the site's live tables directly; WordPress has no API for this, and cached results would be stale.
+        // phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Large files are read and written in small pieces; WP_Filesystem reads and writes whole files in memory.
+        // phpcs:disable WordPress.DB.PreparedSQLPlaceholders.UnquotedComplexPlaceholder -- Table and column names go inside backticks as %1$s: the %i placeholder needs WordPress 6.2 and this plugin supports 5.0. The names are the site's own, validated before use.
+        // phpcs:disable WordPress.DB.DirectDatabaseQuery.SchemaChange -- SHOW CREATE TABLE only reads the table definition for the export.
+        // phpcs:disable PluginCheck.Security.DirectDB.UnescapedDBParameter -- The added SQL pieces come from this class's helpers, each built with $wpdb->prepare().
         global $wpdb;
 
         self::set_time_limit_safe(600);
@@ -5766,6 +6554,10 @@ class InstaMigrate {
         // the level is invisible downstream. A plain .sql is still produced when gzip=0
         // (bridge/import paths that consume a local file_path).
         $write = null;
+        // 1.9.8: every write is checked. A short or failed write (a full disk or quota) stops the
+        // export, deletes the partial file and returns write_failed, instead of a truncated dump
+        // reported as a success.
+        $write_failed = false;
         if ($gzip) {
             $final_file = $dump_file . '.gz';
             // phpcs:ignore WordPress.WP.AlternativeFunctions -- Streaming gzip write of SQL dump; holding the whole dump in memory is not viable.
@@ -5773,7 +6565,15 @@ class InstaMigrate {
             if (!$gz) {
                 return new WP_Error('write_error', 'Cannot create gzip dump file.', ['status' => 500]);
             }
-            $write = function ($s) use ($gz) { gzwrite($gz, $s); };
+            $write = function ($s) use ($gz, &$write_failed) {
+                if ($write_failed || $s === '') {
+                    return;
+                }
+                $n = gzwrite($gz, $s);
+                if ($n === false || $n !== strlen($s)) {
+                    $write_failed = true;
+                }
+            };
         } else {
             $final_file = $dump_file;
             // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Streaming write of SQL dump; WP_Filesystem->put_contents() would require holding entire dump in memory.
@@ -5782,7 +6582,16 @@ class InstaMigrate {
                 return new WP_Error('write_error', 'Cannot create dump file.', ['status' => 500]);
             }
             // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- Streaming write to SQL dump file; see fopen comment above.
-            $write = function ($s) use ($fh) { fwrite($fh, $s); };
+            $write = function ($s) use ($fh, &$write_failed) {
+                if ($write_failed || $s === '') {
+                    return;
+                }
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- streaming write of the SQL dump; see the fopen comment above.
+                $n = fwrite($fh, $s);
+                if ($n === false || $n !== strlen($s)) {
+                    $write_failed = true;
+                }
+            };
         }
 
         $write("-- InstaMigrate DB Export v2 (multi-row INSERT)\n");
@@ -5814,21 +6623,22 @@ class InstaMigrate {
                 $wpdb->query($wpdb->prepare('SET SESSION sql_mode = %s', $saved_sql_mode));
             }
         };
-        $abort = function ($message) use ($gzip, $final_file, &$gz, &$fh, $restore_sql_mode) {
+        $abort = function ($message, $code = 'export_failed') use ($gzip, $final_file, &$gz, &$fh, $restore_sql_mode) {
             global $wpdb;
             $wpdb->query('ROLLBACK');
             $restore_sql_mode();
             if ($gzip) { gzclose($gz); } else { fclose($fh); }
-            @unlink($final_file);
-            return new WP_Error('export_failed', $message, ['status' => 500]);
+            wp_delete_file($final_file);
+            return new WP_Error($code, $message, ['status' => 500]);
         };
+        $write_failed_message = 'Writing the dump file failed (is the disk or the account quota full?). The partial file was deleted.';
 
         foreach ($tables as $table) {
             // Sanitize table name (from SHOW TABLES — trusted DB metadata).
             $safe_table = preg_replace('/[^a-zA-Z0-9_]/', '', $table);
 
             // Get CREATE TABLE statement
-            $create = $wpdb->get_row("SHOW CREATE TABLE `$safe_table`", ARRAY_A);
+            $create = $wpdb->get_row($wpdb->prepare('SHOW CREATE TABLE `%1$s`', $safe_table), ARRAY_A);
             if (!$create) continue;
 
             $create_sql = (isset($create['Create Table']) ? $create['Create Table'] : (isset($create['Create View']) ? $create['Create View'] : null));
@@ -5848,7 +6658,7 @@ class InstaMigrate {
             // Numeric columns must NOT be hex-encoded because MySQL interprets
             // 0x31 as integer 49, not as string "1" → integer 1.
             // Text/blob columns use hex encoding for binary-safe export.
-            $columns_info = $wpdb->get_results("SHOW COLUMNS FROM `$safe_table`", ARRAY_A);
+            $columns_info = $wpdb->get_results($wpdb->prepare('SHOW COLUMNS FROM `%1$s`', $safe_table), ARRAY_A);
             $numeric_columns = [];
             if ($columns_info) {
                 foreach ($columns_info as $col) {
@@ -5872,7 +6682,7 @@ class InstaMigrate {
             // 1.9.4 (F6): leave insta_migrate_api_key / insta_migrate_tmp_token out of options and
             // sitemeta. The SAME condition goes on the row count below and on both paging queries,
             // or the snapshot safety net would see fewer rows than the table holds and stop.
-            $own_rows = $this->export_own_rows_condition($safe_table, $columns_info);
+            $own_col = $this->export_own_rows_column($safe_table, $columns_info);
             $batch_size = $this->export_batch_rows($safe_table);
             $last_key = null;
             // Each table is read from one consistent snapshot (1.9.3), so rows the live site writes
@@ -5889,7 +6699,7 @@ class InstaMigrate {
             // guaranteed there: skip the net.
             if ($pk_columns && $snapshot && !property_exists($wpdb, 'dbhs') && 'innodb' === strtolower((string) $wpdb->get_var($wpdb->prepare(
                 'SELECT `ENGINE` FROM information_schema.TABLES WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = %s', $safe_table)))) {
-                $expected_rows = $wpdb->get_var("SELECT COUNT(*) FROM `$safe_table`" . ($own_rows !== '' ? " WHERE $own_rows" : ''));
+                $expected_rows = $wpdb->get_var($wpdb->prepare('SELECT COUNT(*) FROM `%1$s`', $safe_table) . $this->export_own_rows_where($own_col));
                 if ($wpdb->last_error) {
                     return $abort("Export of `$safe_table` failed: " . $wpdb->last_error);
                 }
@@ -5904,14 +6714,17 @@ class InstaMigrate {
 
             while (true) {
                 if ($pk_columns) {
-                    $sql = $this->export_keyset_sql($safe_table, $pk_columns, $last_key, $batch_size, $own_rows);
-                    if ($sql === null) {
+                    if (!$this->export_keyset_encodable($pk_columns, $last_key)) {
                         return $abort("Export of `$safe_table` stopped: a primary key value could not be encoded.");
                     }
-                    $rows = $wpdb->get_results($sql, ARRAY_A);
+                    $rows = $wpdb->get_results(
+                        $wpdb->prepare('SELECT * FROM `%1$s`', $safe_table) . $this->export_keyset_where($pk_columns, $last_key, $own_col)
+                            . ' ORDER BY ' . $this->sql_identifiers($this->export_pk_names($pk_columns)) . $wpdb->prepare(' LIMIT %d', $batch_size),
+                        ARRAY_A
+                    );
                 } else {
                     $rows = $wpdb->get_results(
-                        $wpdb->prepare("SELECT * FROM `$safe_table`" . ($own_rows !== '' ? " WHERE $own_rows" : '') . " LIMIT %d OFFSET %d", $batch_size, $offset),
+                        $wpdb->prepare('SELECT * FROM `%1$s`', $safe_table) . $this->export_own_rows_where($own_col) . $wpdb->prepare(' LIMIT %d OFFSET %d', $batch_size, $offset),
                         ARRAY_A
                     );
                 }
@@ -5990,6 +6803,9 @@ class InstaMigrate {
                 }
                 unset($rows);
                 $offset += $fetched_rows;
+                if ($write_failed) {
+                    return $abort($write_failed_message, 'write_failed');
+                }
                 // Hex roughly doubles each value; a batch over ~32MB of output (~16MB of data) is
                 // twice the plan, so the next ones are halved.
                 if ($fetched_bytes > 33554432 && $batch_size > 1) {
@@ -6006,6 +6822,9 @@ class InstaMigrate {
                 $write($insert_prefix . implode(",\n", $pending_values) . ";\n");
             }
             $write("\n");
+            if ($write_failed) {
+                return $abort($write_failed_message, 'write_failed');
+            }
             if ($snapshot) {
                 $wpdb->query('COMMIT');
             }
@@ -6022,10 +6841,14 @@ class InstaMigrate {
         // gzip was requested (compressed inline, single pass), or plain .sql otherwise — so
         // there is no second read-and-compress pass and no temporary .sql to clean up.
         if ($gzip) {
-            gzclose($gz);
+            $closed = gzclose($gz);
         } else {
             // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
-            fclose($fh);
+            $closed = fclose($fh);
+        }
+        if ($write_failed || !$closed) {
+            wp_delete_file($final_file);
+            return new WP_Error('write_failed', $write_failed_message, ['status' => 500]);
         }
 
         return rest_ensure_response([
@@ -6036,6 +6859,7 @@ class InstaMigrate {
             'gzipped'    => $gzip,
             'skipped_data_tables' => $skipped_data,
         ]);
+        // phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.WP.AlternativeFunctions.file_system_operations_fclose, WordPress.DB.PreparedSQLPlaceholders.UnquotedComplexPlaceholder, WordPress.DB.DirectDatabaseQuery.SchemaChange, PluginCheck.Security.DirectDB.UnescapedDBParameter
     }
 
     /**
@@ -6050,13 +6874,15 @@ class InstaMigrate {
      * @return array<int, array{name: string, kind: string, charset: string, collation: string}>
      */
     private function export_primary_key($safe_table) {
+        // phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Migration work reads and writes the site's live tables directly; WordPress has no API for this, and cached results would be stale.
+        // phpcs:disable WordPress.DB.PreparedSQLPlaceholders.UnquotedComplexPlaceholder -- Table and column names go inside backticks as %1$s: the %i placeholder needs WordPress 6.2 and this plugin supports 5.0. The names are the site's own, validated before use.
         global $wpdb;
-        $keys = $wpdb->get_results("SHOW KEYS FROM `$safe_table` WHERE `Key_name` = 'PRIMARY'", ARRAY_A);
+        $keys = $wpdb->get_results($wpdb->prepare('SHOW KEYS FROM `%1$s`', $safe_table) . $wpdb->prepare(' WHERE `Key_name` = %s', 'PRIMARY'), ARRAY_A);
         if (!$keys || $wpdb->last_error) {
             return [];
         }
         $columns = [];
-        foreach ((array) $wpdb->get_results("SHOW FULL COLUMNS FROM `$safe_table`", ARRAY_A) as $c) {
+        foreach ((array) $wpdb->get_results($wpdb->prepare('SHOW FULL COLUMNS FROM `%1$s`', $safe_table), ARRAY_A) as $c) {
             $columns[$c['Field']] = $c;
         }
         usort($keys, function ($a, $b) { return (int) $a['Seq_in_index'] - (int) $b['Seq_in_index']; });
@@ -6092,6 +6918,7 @@ class InstaMigrate {
             $out[] = ['name' => $name, 'kind' => $kind, 'charset' => isset($cm[1]) && $kind === 'str' ? $cm[1] : '', 'collation' => $kind === 'str' ? $collation : ''];
         }
         return $out;
+        // phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQLPlaceholders.UnquotedComplexPlaceholder
     }
 
     /**
@@ -6102,6 +6929,7 @@ class InstaMigrate {
      */
     private function export_batch_rows($safe_table) {
         global $wpdb;
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Migration work reads and writes the site's live tables directly; WordPress has no API for this, and cached results would be stale.
         $avg = (int) $wpdb->get_var($wpdb->prepare(
             'SELECT `AVG_ROW_LENGTH` FROM information_schema.TABLES WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = %s',
             $safe_table
@@ -6113,66 +6941,81 @@ class InstaMigrate {
     }
 
     /**
-     * One key value as an SQL literal that compares exactly as the column does, built from ASCII
-     * only (wpdb refuses non-ASCII queries on some table charsets): numbers and dates as validated
-     * text, character keys as hex converted to the column's charset and collation, binary keys as
-     * hex. Null when the value doesn't fit its kind.
+     * One key comparison, `column` <op> value, that compares exactly as the column does, built from
+     * ASCII only (wpdb refuses non-ASCII queries on some table charsets): numbers stay a validated
+     * literal (%d would cut BIGINT UNSIGNED, and a quoted number compares as a float), dates go
+     * through %s, character keys as hex converted to the column's charset and collation, binary
+     * keys as hex. Null when the value doesn't fit its kind.
      */
-    private function export_key_literal(array $pk, $value) {
-        $v = (string) $value;
+    private function export_key_compare(array $pk, $op, $value) {
+        // phpcs:disable WordPress.DB.PreparedSQLPlaceholders.UnquotedComplexPlaceholder -- Table and column names go inside backticks as %1$s: the %i placeholder needs WordPress 6.2 and this plugin supports 5.0. The names are the site's own, validated before use.
+        global $wpdb;
+        $v   = (string) $value;
+        $col = $wpdb->prepare('`%1$s` ', $pk['name']) . $op . ' ';
         switch ($pk['kind']) {
             case 'int':
-                return preg_match('/^-?[0-9]+$/', $v) ? $v : null;
+                return preg_match('/^-?[0-9]+$/', $v) ? $col . $v : null;
             case 'dec':
-                return preg_match('/^-?[0-9]+(\.[0-9]+)?$/', $v) ? $v : null;
+                return preg_match('/^-?[0-9]+(\.[0-9]+)?$/', $v) ? $col . $v : null;
             case 'date':
-                return preg_match('/^-?[0-9:. -]+$/', $v) ? "'" . $v . "'" : null;
+                return preg_match('/^-?[0-9:. -]+$/', $v) ? $col . $wpdb->prepare('%s', $v) : null;
             case 'bin':
-                return $v === '' ? "''" : '0x' . bin2hex($v);
+                return $col . $wpdb->prepare('UNHEX(%s)', bin2hex($v));
             case 'str':
-                $hex = $v === '' ? "''" : '0x' . bin2hex($v);
-                return 'CONVERT(' . $hex . ' USING ' . $pk['charset'] . ') COLLATE ' . $pk['collation'];
+                return $col . $wpdb->prepare('CONVERT(UNHEX(%s)', bin2hex($v))
+                    . $wpdb->prepare(' USING %1$s) COLLATE %2$s', $pk['charset'], $pk['collation']);
         }
         return null;
+        // phpcs:enable WordPress.DB.PreparedSQLPlaceholders.UnquotedComplexPlaceholder
+    }
+
+    /** False when a value of $last_key can't be encoded (null = the first page, always fine). */
+    private function export_keyset_encodable(array $pk_columns, $last_key) {
+        if ($last_key === null) {
+            return true;
+        }
+        foreach ($pk_columns as $i => $pk) {
+            if ($this->export_key_compare($pk, '=', $last_key[$i]) === null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** The primary key's column names, in key order. */
+    private function export_pk_names(array $pk_columns) {
+        $names = [];
+        foreach ($pk_columns as $pk) {
+            $names[] = $pk['name'];
+        }
+        return $names;
     }
 
     /**
-     * The next page after $last_key (null = the first page), ordered by the primary key. A composite
-     * key uses the expanded form (a > x) OR (a = x AND b > y) …, which MySQL can serve from the index.
-     * Null when a key value can't be encoded.
+     * ' WHERE …' for the page after $last_key (null = the first page), or ''. A composite key uses
+     * the expanded form (a > x) OR (a = x AND b > y) …, which MySQL can serve from the index. The
+     * own-rows filter (1.9.4, F6: this plugin's own secrets) is ANDed with the paging condition.
+     * Check export_keyset_encodable() first.
      */
-    private function export_keyset_sql($safe_table, array $pk_columns, $last_key, $limit, $extra_where = '') {
-        $order = [];
-        foreach ($pk_columns as $pk) {
-            $order[] = '`' . $pk['name'] . '`';
+    private function export_keyset_where(array $pk_columns, $last_key, $own_col) {
+        $conds  = [];
+        $filter = $this->export_own_rows_filter($own_col);
+        if ($filter !== '') {
+            $conds[] = $filter;
         }
-        $where = '';
         if ($last_key !== null) {
-            $lits = [];
-            foreach ($pk_columns as $i => $pk) {
-                $lit = $this->export_key_literal($pk, $last_key[$i]);
-                if ($lit === null) {
-                    return null;
-                }
-                $lits[] = $lit;
-            }
             $or = [];
             $n  = count($pk_columns);
             for ($i = 0; $i < $n; $i++) {
                 $and = [];
-                for ($j = 0; $j < $i; $j++) {
-                    $and[] = '`' . $pk_columns[$j]['name'] . '` = ' . $lits[$j];
+                for ($j = 0; $j <= $i; $j++) {
+                    $and[] = $this->export_key_compare($pk_columns[$j], $j < $i ? '=' : '>', $last_key[$j]);
                 }
-                $and[] = '`' . $pk_columns[$i]['name'] . '` > ' . $lits[$i];
                 $or[] = '(' . implode(' AND ', $and) . ')';
             }
-            $where = ' WHERE ' . implode(' OR ', $or);
+            $conds[] = '(' . implode(' OR ', $or) . ')';
         }
-        // 1.9.4 (F6): an extra row filter (this plugin's own secrets), ANDed with the paging condition.
-        if ($extra_where !== '') {
-            $where = $where === '' ? " WHERE $extra_where" : " WHERE $extra_where AND (" . substr($where, 7) . ')';
-        }
-        return "SELECT * FROM `$safe_table`$where ORDER BY " . implode(', ', $order) . ' LIMIT ' . (int) $limit;
+        return $conds ? ' WHERE ' . implode(' AND ', $conds) : '';
     }
 
     // ─── Route: Files Archive ───────────────────────────────────
@@ -6274,7 +7117,8 @@ class InstaMigrate {
                 $tar_path = $tmp . "/$archive_name.tar";
                 try {
                     $phar = new PharData($tar_path);
-                    $phar->buildFromDirectory(dirname($source_dir), '/^' . preg_quote(rtrim($source_dir, '/'), '/') . '/');
+                    // 1.9.8: the pattern also leaves out any wp-config.php.
+                    $phar->buildFromDirectory(dirname($source_dir), '/^' . preg_quote(rtrim($source_dir, '/'), '/') . '(?!.*[\/\\\\]wp-config\.php$)/i');
                     $phar->compress(Phar::GZ);
                     wp_delete_file($tar_path);
                     $archive_path = $tar_path . '.gz';
@@ -6371,6 +7215,10 @@ class InstaMigrate {
             if ($this->is_excluded($entry, $exclude)) {
                 continue;
             }
+            // 1.9.8: wp-config.php is always left out.
+            if (self::is_wp_config($full) && !is_dir($full)) {
+                continue;
+            }
             // Dereference symlinks to their target (file → stream bytes; dir → recurse).
             $is_dir = is_dir($full); // is_dir/is_file follow symlinks, which is what we want
             if ($is_dir) {
@@ -6384,6 +7232,7 @@ class InstaMigrate {
 
     /** Write a single regular file: 512-byte header, streamed contents in 1 MB chunks, 512-pad. */
     private function tar_write_file($gz, $path, $entry, &$long_paths) {
+        // phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.WP.AlternativeFunctions.file_system_operations_fread, WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Large files are read and written in small pieces; WP_Filesystem reads and writes whole files in memory.
         $size  = filesize($path);
         $mtime = filemtime($path);
         $mode  = @fileperms($path) & 0777;
@@ -6416,6 +7265,7 @@ class InstaMigrate {
         if ($pad) {
             gzwrite($gz, str_repeat("\0", $pad));
         }
+        // phpcs:enable WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.WP.AlternativeFunctions.file_system_operations_fread, WordPress.WP.AlternativeFunctions.file_system_operations_fclose
     }
 
     /**
@@ -6497,6 +7347,8 @@ class InstaMigrate {
             $entry = $prefix . '/' . $item;
             // Caller-requested exclusion (skip-files feature): a matched directory prunes its subtree.
             if ($this->is_excluded($entry, $exclude)) continue;
+            // 1.9.8: wp-config.php is always left out.
+            if (self::is_wp_config($full) && !is_dir($full)) continue;
             if (is_dir($full)) {
                 $zip->addEmptyDir($entry);
                 $this->zip_add_dir($zip, $full, $entry, $exclude);
@@ -6525,7 +7377,7 @@ class InstaMigrate {
         self::set_time_limit_safe(60);
 
         $rel_param   = (string) $request->get_param('path'); // wp-content-relative; '' = content root
-        $content_real = realpath(WP_CONTENT_DIR);
+        $content_real = realpath($this->content_dir());
         if ($content_real === false) {
             return new WP_Error('no_content_dir', 'wp-content directory could not be resolved.', ['status' => 500]);
         }
@@ -6567,6 +7419,7 @@ class InstaMigrate {
             // Never surface our own temp/working dir as migratable content.
             if ($temp_real !== false && realpath($full) === $temp_real) { continue; }
             if ($hide_guards && isset($guard_names[$item]) && is_file($full)) { continue; }
+            if ($hide_guards && $real === $temp_real && $item === '.htaccess' && is_file($full)) { continue; }
             $rel = ($rel_dir === '') ? $item : $rel_dir . '/' . $item;
 
             if (is_dir($full)) {
@@ -6602,8 +7455,8 @@ class InstaMigrate {
     public function route_files_download(WP_REST_Request $request) {
         $file_path = $request->get_param('path');
 
-        // 1.9.4 (F10): read only from the WordPress install, wp-content, uploads, or wp-config.php one
-        // level above the install — checked on the real path, BEFORE existence, so a refused path
+        // 1.9.4 (F10): read only from the WordPress install, wp-content or uploads (1.9.8: never wp-config.php) —
+        // checked on the real path, BEFORE existence, so a refused path
         // gets the same 403 whether it exists or not (no existence oracle) and is not echoed back.
         $checked = $this->download_path_check($file_path);
         if ($checked === false) {
@@ -6665,6 +7518,7 @@ class InstaMigrate {
      * Body: {"pattern": "/path/to/chunks/file.tar.gz.part-*", "output": "/path/to/file.tar.gz"}
      */
     public function route_files_concat(WP_REST_Request $request) {
+        // phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fclose, WordPress.WP.AlternativeFunctions.file_system_operations_fread -- Large files are read and written in small pieces; WP_Filesystem reads and writes whole files in memory.
         $pattern = $request->get_param('pattern');
         $output  = $request->get_param('output');
 
@@ -6682,7 +7536,7 @@ class InstaMigrate {
             return new WP_Error('temp_dir_error', 'Cannot resolve temp directory', ['status' => 500]);
         }
         $real_output_dir = realpath(dirname($output));
-        if ($real_output_dir === false || strpos($real_output_dir, $allowed_base) !== 0) {
+        if ($real_output_dir === false || !self::path_within($real_output_dir, $allowed_base)) {
             return new WP_Error('invalid_path', 'Output path must be within the plugin temp directory (' . INSTA_MIGRATE_TEMP_DIR . ')', ['status' => 400]);
         }
 
@@ -6709,7 +7563,7 @@ class InstaMigrate {
         foreach ($parts as $part) {
             // Validate each part is within the plugin temp directory
             $real_part = realpath($part);
-            if ($real_part === false || strpos($real_part, $allowed_base) !== 0) {
+            if ($real_part === false || !self::path_within($real_part, $allowed_base)) {
                 fclose($out);
                 wp_delete_file($output);
                 return new WP_Error('invalid_part', "Part file outside temp directory: $part", ['status' => 400]);
@@ -6736,6 +7590,7 @@ class InstaMigrate {
             'size'    => $total_size,
             'parts'   => count($parts),
         ]);
+        // phpcs:enable WordPress.WP.AlternativeFunctions.file_system_operations_fclose, WordPress.WP.AlternativeFunctions.file_system_operations_fread
     }
 
     // ─── File Search-Replace (for static CSS/JS files on disk) ──
@@ -6780,7 +7635,7 @@ class InstaMigrate {
             $uploads_basedir = wp_upload_dir()['basedir'];
             $real_uploads = realpath($uploads_basedir);
             $real_dir = realpath($directory);
-            if ($real_dir === false || $real_uploads === false || strpos($real_dir, $real_uploads) !== 0) {
+            if ($real_dir === false || $real_uploads === false || !self::path_within($real_dir, $real_uploads)) {
                 return new WP_Error('invalid_path', 'Directory must be within the uploads directory', ['status' => 400]);
             }
 
@@ -6872,6 +7727,12 @@ class InstaMigrate {
     }
 
     private function rmdir_recursive($dir) {
+        // 1.9.8: a symlink is removed as a link and never followed, so deleting a folder can never
+        // delete files outside it.
+        if (is_link($dir)) {
+            wp_delete_file($dir); // removes the link itself, never its target
+            return !is_link($dir);
+        }
         if (!file_exists($dir)) return true;
         if (!is_dir($dir)) {
             wp_delete_file($dir);
@@ -6879,10 +7740,15 @@ class InstaMigrate {
         }
 
         $items = scandir($dir);
+        if ($items === false) {
+            return false;
+        }
         foreach ($items as $item) {
             if ($item === '.' || $item === '..') continue;
             $path = $dir . '/' . $item;
-            if (is_dir($path)) {
+            if (is_link($path)) {
+                wp_delete_file($path); // a symlink: removes the link, never its target
+            } elseif (is_dir($path)) {
                 $this->rmdir_recursive($path);
             } else {
                 wp_delete_file($path);
@@ -6894,85 +7760,6 @@ class InstaMigrate {
             return $wp_filesystem->rmdir($dir);
         }
         return false;
-    }
-
-    public function install_activate_plugin(WP_REST_Request $request) {
-        // Whole body guarded, matching the other /plugins/* and /core/* handlers: sanitize_url()
-        // runs the `clean_url` filter, so even the validation can throw from third-party code. An
-        // unguarded fatal returns a bare 500 with no JSON envelope, which the migration agent
-        // cannot tell apart from the site being down.
-        try {
-            $plugin_url = $request->get_param('plugin_url');
-            $plugin_url = empty( $plugin_url ) ? $plugin_url : sanitize_url( $plugin_url, array( 'https' ) );
-            if ( empty( $plugin_url ) || ! filter_var( $plugin_url, FILTER_VALIDATE_URL ) ) {
-                return new WP_Error( 'invalid_params', 'Invalid plugin URL ' . $plugin_url, [ 'status' => 400 ] );
-            }
-
-            if ( ! class_exists( 'WP_Upgrader' ) ) {
-                require_once ABSPATH . 'wp-admin/includes/class-wp-upgrader.php';
-            }
-
-            if ( ! class_exists( 'Plugin_Upgrader' ) ) {
-                require_once ABSPATH . 'wp-admin/includes/class-plugin-upgrader.php';
-            }
-
-            if ( ! class_exists( 'Automatic_Upgrader_Skin' ) ) {
-                require_once ABSPATH . 'wp-admin/includes/class-automatic-upgrader-skin.php';
-            }
-
-            if ( ! function_exists( 'request_filesystem_credentials' ) ) {
-                require_once ABSPATH . 'wp-admin/includes/file.php';
-            }
-
-            if ( ! function_exists( 'get_plugin_data' ) ) {
-                require_once ABSPATH . 'wp-admin/includes/plugin.php';
-            }
-
-            $skin = new \Automatic_Upgrader_Skin();
-            $upgrader = new \Plugin_Upgrader( $skin );
-
-            $result = $upgrader->install( $plugin_url, [
-                'overwrite_package' => true,
-            ] );
-
-            if ( is_wp_error( $result ) ) {
-                return new WP_Error( 'install_failed', $result->get_error_message(), [ 'status' => 500 ] );
-            }
-            if ( ! $result ) {
-                return new WP_Error( 'install_failed', sprintf( esc_html( 'Installation failed! Please check minimum supported WordPress version of the %s' ), 'plugin' ), [ 'status' => 500 ] );
-            }
-
-            if ( ! function_exists( 'wp_clean_update_cache' ) || ! function_exists( 'wp_update_plugins' ) ) {
-                require_once ABSPATH . 'wp-includes/update.php';
-            }
-            wp_clean_update_cache();
-            wp_update_plugins();
-
-            $plugin_file = $upgrader->plugin_info();
-            if ( ! $plugin_file ) {
-                return new WP_Error( 'plugin_file_unresolved', 'Failed to resolve plugin file after installation.', [ 'status' => 500 ] );
-            }
-
-            if ( ! function_exists( 'activate_plugin' ) ) {
-                require_once ABSPATH . 'wp-admin/includes/plugin.php';
-            }
-            // activate_plugin() executes the plugin's own top-level code and its activation hook,
-            // so a broken or host-incompatible plugin throws from HERE — the most likely fatal in
-            // this handler, and precisely the Newfold/hiive.cloud case documented in kb/host-quirks.md.
-            $activated = activate_plugin( $plugin_file );
-            if ( is_wp_error( $activated ) ) {
-                return new WP_Error( 'activate_failed', $activated->get_error_message() . ' Failed to activate plugin ' . $plugin_file, [ 'status' => 500 ] );
-            }
-
-            return rest_ensure_response( [
-                'success' => true,
-                'message' => esc_html( 'Success!' ),
-            ] );
-        } catch (\Exception $e) {
-            return new WP_Error( 'exception', $e->getMessage(), [ 'status' => 500 ] );
-        } catch (\Throwable $e) {
-            return new WP_Error( 'exception', $e->getMessage(), [ 'status' => 500 ] );
-        }
     }
 
     /**
@@ -7246,9 +8033,9 @@ class InstaMigrate {
      * Returns true (deleted), false (was not there) or WP_Error.
      */
     private function delete_wp_content_dir( $relative ) {
-        $content_root = realpath( WP_CONTENT_DIR );
+        $content_root = realpath( $this->content_dir() );
         if ( ! $content_root ) {
-            return new WP_Error( 'no_content_dir', 'Could not resolve WP_CONTENT_DIR.' );
+            return new WP_Error( 'no_content_dir', 'Could not resolve the wp-content folder.' );
         }
 
         $target = $content_root . '/' . ltrim( (string) $relative, '/' );
@@ -7311,7 +8098,19 @@ class InstaMigrate {
             return [ 'ok' => true, 'skipped' => true, 'reason' => 'opcache not available' ];
         }
         $reset = @opcache_reset();
-        return [ 'ok' => false !== $reset, 'method' => 'opcache_reset' ];
+        if ( false !== $reset ) {
+            return [ 'ok' => true, 'method' => 'opcache_reset' ];
+        }
+        // false has three meanings. Two of them are not failures: a reset is already on its way, or
+        // the opcode cache is switched off (or its API restricted) for this site.
+        $status = function_exists( 'opcache_get_status' ) ? @opcache_get_status( false ) : false;
+        if ( is_array( $status ) && ( ! empty( $status['restart_pending'] ) || ! empty( $status['restart_in_progress'] ) ) ) {
+            return [ 'ok' => true, 'method' => 'opcache_reset', 'note' => 'a reset was already pending' ];
+        }
+        if ( ! is_array( $status ) || empty( $status['opcache_enabled'] ) ) {
+            return [ 'ok' => true, 'skipped' => true, 'reason' => 'opcache is disabled or restricted for this site' ];
+        }
+        return [ 'ok' => false, 'method' => 'opcache_reset' ];
     }
 
     /**
@@ -7371,7 +8170,8 @@ class InstaMigrate {
      * (instamigrate/) and the zip-upload dir (insta-migrate/).
      */
     private function self_plugin_files() {
-        return [ 'instamigrate/insta-migrate.php', 'insta-migrate/insta-migrate.php' ];
+        // 1.9.8: plus the folder this copy actually runs from, in case it is neither of the two.
+        return array_values( array_unique( [ 'instamigrate/insta-migrate.php', 'insta-migrate/insta-migrate.php', plugin_basename( INSTA_MIGRATE_PLUGIN_FILE ) ] ) );
     }
 
     /**
@@ -7480,7 +8280,7 @@ class InstaMigrate {
                     $refused[] = $plugin_file;
                 } elseif ( ! isset( $installed[ $plugin_file ] ) ) {
                     $dir = dirname( $plugin_file );
-                    if ( file_exists( WP_PLUGIN_DIR . '/' . ( '.' === $dir ? $plugin_file : $dir ) ) ) {
+                    if ( file_exists( $this->plugins_dir() . '/' . ( '.' === $dir ? $plugin_file : $dir ) ) ) {
                         $refused[] = $plugin_file;
                     } else {
                         $absent[] = $plugin_file;
@@ -7493,6 +8293,22 @@ class InstaMigrate {
                     'Not an installed plugin: ' . implode( ', ', $refused ) . '. Nothing was deleted.',
                     [ 'status' => 400, 'refused' => $refused ]
                 );
+            }
+
+            // 1.9.8: a network-activated plugin serves every site of the network, so it is not
+            // deleted from here. Checked before anything is deactivated.
+            if ( is_multisite() ) {
+                $network_active = array_values( array_intersect(
+                    $plugin_files,
+                    array_keys( (array) get_site_option( 'active_sitewide_plugins', [] ) )
+                ) );
+                if ( $network_active ) {
+                    return new WP_Error(
+                        'network_active',
+                        'Network-activated plugin, not deleted: ' . implode( ', ', $network_active ) . '. Nothing was deleted.',
+                        [ 'status' => 400, 'refused' => $network_active ]
+                    );
+                }
             }
 
             // delete_plugins() requires plugins to be inactive — deactivate first.
@@ -7786,33 +8602,41 @@ class InstaMigrate {
     }
 
     /**
-     * Update this plugin in place from wordpress.org with core's Plugin_Upgrader (1.9.5).
+     * Update this plugin in place from wordpress.org with core's Plugin_Upgrader (1.9.5; 1.9.8).
      *
      * Why: the only other way to raise an installed copy is deactivate -> delete -> reinstall over
      * WP-core REST. That needs an application password, drops the API key (deactivate() deletes it)
      * and can end with the plugin removed and not reinstalled. Here no deactivation hook fires, so
      * the API key, temp token and crons are kept, and the plugin's own key is the only credential.
      *
-     * Guarantees:
-     *  - the package comes from wordpress.org only (plugin API download_link, else the fixed
-     *    downloads.wordpress.org URL); the caller cannot supply a URL;
-     *  - raise-only: a package that is not newer than the running version is skipped, checked on
-     *    the unpacked package itself before the old directory is touched;
-     *  - the update lands in the directory this plugin runs from (instamigrate/ or insta-migrate/).
-     *    A second copy in the other directory fatals every route ("Cannot redeclare class");
-     *  - the old files are backed up first and restored if the copy fails.
+     * 1.9.8: the update is done the way the Plugins screen's "Update now" link does it
+     * (wp_ajax_update_plugin): WordPress's own update check, then Plugin_Upgrader::bulk_upgrade().
+     * WordPress keeps the plugin active, takes its own temporary backup of the old version and
+     * restores it if the update fails (WordPress 6.3+). The plugin makes no backup of its own.
+     * (Plugin_Upgrader::upgrade() is not used: outside cron it deactivates the plugin it updates,
+     * which would remove this route and leave the site without its migration plugin.)
      *
-     * Body: {"force_fallback":true} skips the plugin API and uses the fixed URL (diagnostic).
+     * Guarantees:
+     *  - the package is the one WordPress's update check returns for this plugin, and it must come
+     *    from https://downloads.wordpress.org/; the caller cannot supply a URL;
+     *  - raise-only: nothing happens unless wordpress.org offers a newer version, and the unpacked
+     *    package is checked again before the old version is replaced;
+     *  - only the wordpress.org install (instamigrate/insta-migrate.php). A copy in another folder,
+     *    or WordPress older than 6.3, gets unsupported_install / unsupported_wp_version and is
+     *    updated by the migration agent's reinstall path instead.
      */
     public function self_update( WP_REST_Request $request ) {
         try {
-            global $wp_version, $wp_filesystem;
-            if ( version_compare( $wp_version, '5.5', '<' ) ) {
-                return new WP_Error( 'unsupported_wp_version', 'Self-update needs WordPress 5.5 or newer.', [ 'status' => 500 ] );
+            global $wp_version;
+            if ( version_compare( $wp_version, '6.3', '<' ) ) {
+                return new WP_Error( 'unsupported_wp_version', 'Self-update needs WordPress 6.3 or newer.', [ 'status' => 500 ] );
+            }
+            $plugin = plugin_basename( INSTA_MIGRATE_PLUGIN_FILE );
+            if ( 'instamigrate/insta-migrate.php' !== $plugin ) {
+                return new WP_Error( 'unsupported_install', 'Self-update covers only the wordpress.org install (instamigrate/insta-migrate.php); this copy runs from ' . $plugin . '.', [ 'status' => 409 ] );
             }
             require_once ABSPATH . 'wp-admin/includes/file.php';
             require_once ABSPATH . 'wp-admin/includes/plugin.php';
-            require_once ABSPATH . 'wp-admin/includes/plugin-install.php';
             require_once ABSPATH . 'wp-admin/includes/class-wp-upgrader.php';
             if ( ! class_exists( 'Plugin_Upgrader' ) ) {
                 require_once ABSPATH . 'wp-admin/includes/class-plugin-upgrader.php';
@@ -7820,89 +8644,83 @@ class InstaMigrate {
             if ( ! class_exists( 'Automatic_Upgrader_Skin' ) ) {
                 require_once ABSPATH . 'wp-admin/includes/class-automatic-upgrader-skin.php';
             }
+            if ( ! function_exists( 'wp_update_plugins' ) ) {
+                require_once ABSPATH . WPINC . '/update.php';
+            }
             if ( ! $this->init_filesystem() || 'direct' !== get_filesystem_method() ) {
                 return new WP_Error( 'fs_credentials_required', 'Filesystem credentials required — this host cannot update plugins over the REST API.', [ 'status' => 500 ] );
             }
 
-            $current  = INSTA_MIGRATE_VERSION;
-            $package  = 'https://downloads.wordpress.org/plugin/instamigrate.zip';
-            $source   = 'fallback_url';
-            $api      = plugins_api( 'plugin_information', [ 'slug' => 'instamigrate', 'fields' => [ 'sections' => false ] ] );
-            if ( empty( $request->get_param( 'force_fallback' ) ) && ! is_wp_error( $api ) && ! empty( $api->download_link ) && ! empty( $api->version ) ) {
-                if ( version_compare( $api->version, $current, '<=' ) ) {
-                    return rest_ensure_response( [ 'success' => true, 'skipped' => true, 'previous_version' => $current, 'current_version' => $current, 'message' => 'Already at or above the wordpress.org release (' . $api->version . ').' ] );
-                }
-                $package = $api->download_link;
-                $source  = 'plugins_api';
+            $current = INSTA_MIGRATE_VERSION;
+
+            // WordPress's own update check, run now rather than read from a possibly old cache.
+            delete_site_transient( 'update_plugins' );
+            wp_update_plugins();
+            $updates = get_site_transient( 'update_plugins' );
+            $offer   = ( is_object( $updates ) && isset( $updates->response[ $plugin ] ) ) ? $updates->response[ $plugin ] : null;
+            $offered = ( is_object( $offer ) && ! empty( $offer->new_version ) ) ? (string) $offer->new_version : '';
+            if ( '' === $offered || version_compare( $offered, $current, '<=' ) ) {
+                return rest_ensure_response( [
+                    'success'          => true,
+                    'skipped'          => true,
+                    'previous_version' => $current,
+                    'current_version'  => $current,
+                    'message'          => 'wordpress.org offers nothing newer than ' . $current . '.',
+                ] );
+            }
+            $package = ! empty( $offer->package ) ? (string) $offer->package : '';
+            $parts   = wp_parse_url( $package );
+            if ( ! is_array( $parts ) || empty( $parts['scheme'] ) || 'https' !== strtolower( $parts['scheme'] )
+                || empty( $parts['host'] ) || 'downloads.wordpress.org' !== strtolower( $parts['host'] ) ) {
+                return new WP_Error( 'package_not_allowed', 'The update package must come from https://downloads.wordpress.org/; nothing was changed.', [ 'status' => 409 ] );
             }
 
-            $self_dir  = untrailingslashit( dirname( __FILE__ ) );
-            $self_base = basename( $self_dir );
-            $main      = basename( __FILE__ );
-
-            $backup = WP_CONTENT_DIR . '/upgrade/instamigrate-backup-' . wp_generate_password( 8, false );
-            if ( ! wp_mkdir_p( $backup ) || is_wp_error( copy_dir( $self_dir, $backup ) ) ) {
-                return new WP_Error( 'backup_failed', 'Could not back up the current plugin files; nothing was changed.', [ 'status' => 500 ] );
-            }
-
-            // Runs BEFORE the old directory is cleared: validate the package, refuse a non-newer
-            // version, and rename the unpacked folder to the directory this plugin runs from.
-            // Plugin_Upgrader::install() returns a bare false when this filter rejects the package
-            // (the WP_Error only reaches the skin), so the rejection is kept here by reference.
+            // Second raise-only check, on the unpacked package, before the old version is replaced.
+            // bulk_upgrade() returns false when this filter rejects the package (the WP_Error only
+            // reaches the skin), so the rejection is kept here by reference.
             $rejected = null;
-            $filter = function ( $src, $remote_source = '' ) use ( $self_base, $main, $current, &$rejected ) {
-                global $wp_filesystem;
+            $filter = function ( $src ) use ( $current, &$rejected ) {
                 if ( is_wp_error( $src ) ) {
                     return $src;
                 }
-                $file = trailingslashit( $src ) . $main;
-                if ( ! file_exists( $file ) ) {
-                    $rejected = new WP_Error( 'bad_package', 'Package does not contain ' . $main . '.' );
-                    return $rejected;
-                }
-                $data = get_file_data( $file, [ 'Version' => 'Version' ] );
+                $file = trailingslashit( $src ) . 'insta-migrate.php';
+                $data = file_exists( $file ) ? get_file_data( $file, [ 'Version' => 'Version' ] ) : [];
                 if ( empty( $data['Version'] ) || version_compare( $data['Version'], $current, '<=' ) ) {
                     $rejected = new WP_Error( 'not_newer', 'Package version ' . ( ! empty( $data['Version'] ) ? $data['Version'] : '?' ) . ' is not newer than ' . $current . '.' );
                     return $rejected;
                 }
-                $target = trailingslashit( $remote_source ) . $self_base;
-                if ( untrailingslashit( $src ) !== $target ) {
-                    if ( ! $wp_filesystem->move( untrailingslashit( $src ), $target, true ) ) {
-                        $rejected = new WP_Error( 'rename_failed', 'Could not rename the unpacked package folder.' );
-                        return $rejected;
-                    }
-                    return trailingslashit( $target );
-                }
                 return $src;
             };
-            add_filter( 'upgrader_source_selection', $filter, 5, 2 );
+            add_filter( 'upgrader_source_selection', $filter, 5 );
             $upgrader = new \Plugin_Upgrader( new \Automatic_Upgrader_Skin() );
-            $result   = $upgrader->install( $package, [ 'overwrite_package' => true ] );
+            $results  = $upgrader->bulk_upgrade( [ $plugin ] );
             remove_filter( 'upgrader_source_selection', $filter, 5 );
+            $result = ( is_array( $results ) && array_key_exists( $plugin, $results ) ) ? $results[ $plugin ] : $results;
             if ( ! is_wp_error( $result ) && ! $result && $rejected ) {
                 $result = $rejected;
             }
 
             if ( is_wp_error( $result ) && 'not_newer' === $result->get_error_code() ) {
-                $wp_filesystem->delete( $backup, true );
-                return rest_ensure_response( [ 'success' => true, 'skipped' => true, 'previous_version' => $current, 'current_version' => $current, 'package_source' => $source, 'message' => $result->get_error_message() ] );
+                return rest_ensure_response( [ 'success' => true, 'skipped' => true, 'previous_version' => $current, 'current_version' => $current, 'message' => $result->get_error_message() ] );
             }
             if ( is_wp_error( $result ) || ! $result ) {
-                $restored = null;
-                if ( ! file_exists( $self_dir . '/' . $main ) ) {
-                    wp_mkdir_p( $self_dir );
-                    $restored = ! is_wp_error( copy_dir( $backup, $self_dir ) ) && file_exists( $self_dir . '/' . $main );
+                $msg = is_wp_error( $result ) ? $result->get_error_message() : 'Update did not complete.';
+                if ( ! is_wp_error( $result ) && method_exists( $upgrader->skin, 'get_upgrade_messages' ) ) {
+                    $lines = array_filter( array_map( 'wp_strip_all_tags', (array) $upgrader->skin->get_upgrade_messages() ) );
+                    if ( $lines ) {
+                        $msg .= ' ' . implode( ' ', array_slice( $lines, -3 ) );
+                    }
                 }
-                $wp_filesystem->delete( $backup, true );
-                return new WP_Error( 'update_failed', is_wp_error( $result ) ? $result->get_error_message() : 'Update did not complete.', [ 'status' => 500, 'restored' => $restored ] );
+                clearstatcache();
+                return new WP_Error( 'update_failed', $msg, [ 'status' => 500, 'restored' => file_exists( INSTA_MIGRATE_PLUGIN_FILE ) ] );
             }
 
-            $wp_filesystem->delete( $backup, true );
             wp_clean_plugins_cache();
             if ( function_exists( 'wp_opcache_invalidate' ) ) {
-                wp_opcache_invalidate( __FILE__, true );
+                wp_opcache_invalidate( INSTA_MIGRATE_PLUGIN_FILE, true );
             }
-            $data = get_file_data( __FILE__, [ 'Version' => 'Version' ] );
+            clearstatcache();
+            $data = get_file_data( INSTA_MIGRATE_PLUGIN_FILE, [ 'Version' => 'Version' ] );
             $new  = ! empty( $data['Version'] ) ? $data['Version'] : null;
             return rest_ensure_response( [
                 'success'          => true,
@@ -7910,9 +8728,9 @@ class InstaMigrate {
                 'verified'         => ( null !== $new && version_compare( $new, $current, '>' ) ),
                 'previous_version' => $current,
                 'current_version'  => $new,
-                'plugin_file'      => plugin_basename( __FILE__ ),
-                'active'           => is_plugin_active( plugin_basename( __FILE__ ) ),
-                'package_source'   => $source,
+                'plugin_file'      => $plugin,
+                'active'           => is_plugin_active( $plugin ),
+                'package_source'   => 'wordpress_update_check',
             ] );
         } catch (\Exception $e) {
             return new WP_Error( 'exception', $e->getMessage(), [ 'status' => 500 ] );
