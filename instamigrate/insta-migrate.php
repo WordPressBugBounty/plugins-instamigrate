@@ -3,7 +3,7 @@
  * Plugin Name: InstaMigrate
  * Plugin URI: https://wordpress.org/plugins/instamigrate/
  * Description: Migration helper for WordPress site transfers. Provides secure REST API endpoints for database import, file transfer, and search-replace. REMOVE THIS PLUGIN AFTER MIGRATION.
- * Version: 1.9.8
+ * Version: 1.9.9
  * Author: InstaWP
  * Author URI: https://instawp.com/
  * License: MIT
@@ -17,7 +17,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('INSTA_MIGRATE_VERSION', '1.9.8');
+define('INSTA_MIGRATE_VERSION', '1.9.9');
 define('INSTA_MIGRATE_PLUGIN_FILE', __FILE__);
 define('INSTA_MIGRATE_OPTION_KEY', 'insta_migrate_api_key');
 // The temp ROOT. Since 1.9.4 nothing is written here directly: every temp file lives in a
@@ -693,6 +693,7 @@ class InstaMigrate {
      */
     private function cleanup_tmp() {
         $ok = $this->clear_tmp_root(false);
+        $this->delete_legacy_bridge_files(); // 1.9.9: try again if the update could not delete them
         $this->delete_tmp_token();
         if (!is_dir(INSTA_MIGRATE_TEMP_DIR)) {
             wp_mkdir_p(INSTA_MIGRATE_TEMP_DIR);
@@ -744,6 +745,7 @@ class InstaMigrate {
 
     public function tmp_sweep_cron() {
         $this->sweep_tmp(true);
+        $this->delete_legacy_bridge_files(); // 1.9.9: try again if the update could not delete them
     }
 
     /** Throttled sweep run from authenticated REST calls: at most once every 10 minutes. */
@@ -1086,12 +1088,29 @@ class InstaMigrate {
         $this->delete_legacy_bridge_files();
     }
 
-    /** Remove the bridge files versions before 1.9.8 kept in wp-content (one held the bridge secret). */
+    /**
+     * Remove the bridge files versions before 1.9.8 kept in wp-content (one held the bridge secret).
+     * 1.9.9: a file that cannot be deleted (wp-content not writable) is emptied instead, so nothing in it
+     * stays readable; the hourly and end-of-migration cleanups and deactivation try the delete again.
+     * Never throws: this must not stop an update, a cleanup or a page load.
+     */
     private function delete_legacy_bridge_files() {
         foreach (['.instamigrate-bridge.json', '.instamigrate-bridge-state.json', '.instamigrate-bridge-consent.json'] as $name) {
-            $old = $this->content_dir() . '/' . $name;
-            if (file_exists($old) && !is_dir($old)) {
+            try {
+                $old = $this->content_dir() . '/' . $name;
+                if (!file_exists($old) || is_dir($old)) {
+                    continue;
+                }
                 wp_delete_file($old);
+                clearstatcache(true, $old);
+                // Never write through a symbolic link: its target is not ours.
+                if (is_file($old) && !is_link($old) && filesize($old) > 0 && wp_is_writable($old)) {
+                    @file_put_contents($old, '');
+                }
+            } catch (\Exception $e) {
+                continue; // the next cleanup tries again
+            } catch (\Throwable $e) {
+                continue; // the next cleanup tries again
             }
         }
     }

@@ -4,7 +4,7 @@ Tags: migration, migrate, move-wordpress, transfer, clone
 Requires at least: 5.0
 Tested up to: 7.2
 Requires PHP: 5.6
-Stable tag: 1.9.8
+Stable tag: 1.9.9
 License: MIT
 License URI: https://opensource.org/licenses/MIT
 
@@ -98,6 +98,9 @@ Yes. The search-replace engine correctly unserializes PHP data, performs replace
 Two methods: (1) `X-Insta-Key` header with the plugin API key, or (2) WordPress Application Passwords via HTTP Basic Auth (requires admin privileges).
 
 == Changelog ==
+
+= 1.9.9 =
+* Improved: if the old Bridge Mode files from versions before 1.9.8 cannot be deleted from `wp-content`, they are emptied, and the deletion is tried again in the plugin's regular cleanups.
 
 = 1.9.8 =
 * Changed: `wp-config.php` is never downloaded and is left out of every archive.
